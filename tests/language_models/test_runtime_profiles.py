@@ -370,3 +370,16 @@ def test_every_stage_contract_can_at_least_read():
     for stage, requirement in chat_api.STAGE_REQUIREMENTS.items():
         capabilities = requirement['required_runtime_capabilities']
         assert 'fs_read' in capabilities or 'git_write' in capabilities, stage
+
+
+def test_a_roleless_direct_llm_agent_sealed_for_write_gets_a_writable_runtime(tmp_path, toolchains):
+    """Production 2026-11-24: Direct LLM agents with no role ran read-only and answered
+    "Change not made due to read-only session". Chat now seals mode=write for them; the
+    runtime must honor it even without a role file or installation grants."""
+    from subjective_devagents_fastapi.collaboration import select_runtime
+
+    identity = runtime_identity(tmp_path)
+    chosen, _ = select_runtime({'mode': 'write'}, identity, 'Replace the UML menu', grants=None, direct=True)
+    assert chosen.sandbox == 'workspace-write' and chosen.fs_write
+    chosen, _ = select_runtime({'mode': 'write'}, identity, 'what does the menu do?', grants=None, direct=True)
+    assert chosen.fs_write, 'a direct agent keeps write access on a question turn too'
