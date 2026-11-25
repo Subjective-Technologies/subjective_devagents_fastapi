@@ -37,6 +37,9 @@ class TurnStore:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS collaboration_dispatches (dispatch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS coordination_completions (dispatch_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS coordination_commit_outbox (
+                    task_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(task_key, payload)
+                );
                 CREATE TABLE IF NOT EXISTS channel_admissions (dispatch_id TEXT PRIMARY KEY, target TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS channel_bindings (target TEXT PRIMARY KEY, channel_id TEXT NOT NULL, actor_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS conversations (

@@ -172,3 +172,21 @@ def test_roleless_agent_excludes_specialized_strategies():
                           implementation_owners=('ai_coder',), repository_available=True,
                           unbound_agents=('ai_direct',))
     assert select(registry, request).metadata.id == 'simple_v1'
+
+
+def test_legacy_single_claude_needs_no_manager():
+    from subjective_devagents_fastapi.schedulers.models import Assignment
+
+    scheduler = LegacyMultiAgent()
+    request = TaskRequest(('ai_claude',), orchestrators=('ai_claude',),
+                          dedicated_orchestrators=('ai_claude',))
+    decision = scheduler.start(request)
+    assert decision.agents == ('ai_claude',)
+    assert decision.manager is None
+    assert scheduler.compatible(TaskRequest(('ai_claude',), unbound_agents=('ai_claude',)))
+    assignment = Assignment('ai_claude', None, (('ai_claude', ('Claude',)),))
+    outcome = scheduler.on_outcome(ExecutionOutcome('completed', assignment=assignment, reply='Work published.'))
+    assert outcome.agents == ()
+    assert scheduler.on_outcome(ExecutionOutcome(
+        'blocked', error_code='coder_scoping_limit', assignment=assignment,
+    )).action is Action.APPLY_COMPATIBILITY_RESULT

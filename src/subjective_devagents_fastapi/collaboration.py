@@ -132,12 +132,14 @@ def _execute_approved(service, job):
                 raise ModelError('invalid_runtime_identity', 'Task workspace identity is invalid') from None
         assignment = execution.get('runtime_assignment') or execution.get('assignment_brief') or execution['prompt']
         direct = bool(scheduler and scheduler.execution_policy.direct_prompt)
+        solo = bool(scheduler and scheduler.metadata.id == 'legacy_multi_agent'
+                    and len(execution['agents']) == 1 and not execution.get('manager_agent_id'))
         if direct:
             assignment = addressed_assignment(assignment, profile, binding['agent_id'])
         selected, requirements = select_runtime(
             profile, identity, assignment, stage=execution.get('authorized_stage'),
             capabilities=execution.get('required_runtime_capabilities'),
-            grants=execution.get('authorized_runtime_capabilities'), direct=direct)
+            grants=execution.get('authorized_runtime_capabilities'), direct=direct or solo)
         if selected.sandbox != identity.sandbox:
             identifier = 'readonly-' + hashlib.sha256(identity.id.encode()).hexdigest()
             identity = replace(identity, id=identifier, sandbox='read-only')
@@ -149,7 +151,6 @@ def _execute_approved(service, job):
         channel = ChannelSession(binding, binding['agent_id'], '')
         channel.delegation = {k: claims[k] for k in ('channel_id', 'dispatch_id', 'instance_id', 'workflow_id', 'agent_id', 'owner_id')}
         channel.verification = selected.sandbox == 'read-only' and (selected.test_exec or selected.build_exec)
-        channel.assignment = execution['prompt'][-6000:]
         channel.scheduler = scheduler
         if scheduler:
             channel.scheduler_assignment = Assignment(
@@ -171,7 +172,7 @@ def _execute_approved(service, job):
         export = loaded['export']
         channel.workflow_meta = {'workflow_source': loaded['source'], 'workflow_digest': loaded['digest'],
                                  'workflow_loaded_at': loaded['loaded_at']}
-        if direct:
+        if direct or solo and not profile.get('role_file'):
             channel.security_policy = agent_workflow.direct_security_policy(export)
             agent_role = binding['agent_id']
             prompt = execution['prompt']
@@ -182,7 +183,7 @@ def _execute_approved(service, job):
 
             instruction = execution['prompt']
             if scheduler:
-                instruction += scheduler.execution_policy.prompt_suffix
+                instruction += channel.execution_policy.prompt_suffix
             prompt = agent_workflow.wrap_turn(definition, instruction + (
                 facts_block(execution['prompt']) if not identity.ssh_host else ''))
             agent_role = agent_workflow.agent_id_for(profile['role_file'])

@@ -498,6 +498,11 @@ class ChannelSession:
         self.direct_commits = []
         self.direct_pushes = []
         self._direct_push_targets = []
+        self.publication_command = None
+        self.publication_target = None
+        self.publication_results = []
+        self._commit_observations = {}
+        self._pending_commits = []
         self.scheduler_assignment = None
         self.pending_user_decision = None
         self.completion_store = None
@@ -508,8 +513,6 @@ class ChannelSession:
         # Verify profile: a read-only runtime that may run tests, type checks and builds.
         self.verification = False
         self.runtime_profile = None
-        # The latest instruction (tail of the dispatch prompt): Manager names commits it bundles here.
-        self.assignment = ''
         self._last_touch = 0.0
         self._usage_pending = {}
         # True once this runtime is stopping (LanguageModel.close sets it). Shutdown is the
@@ -785,7 +788,10 @@ class ChannelSession:
             'task': {k: task.get(k) for k in ('status', 'phase', 'facts') if task.get(k) is not None},
             'leases': dict(list(leases.items())[-12:]),
             'facts': dict(list(facts.items())[-20:]),
-            'decisions': {k: v for k, v in (state.get('decisions') or {}).items() if v.get('status') == 'PENDING'},
+            'decisions': {k: v for k, v in (state.get('decisions') or {}).items()
+                          if v.get('status') == 'PENDING' or (
+                              v.get('publication_dispatch_id') and v.get('status') == 'RESOLVED'
+                              and v.get('task_revision') == revision and v.get('expires_at', 0) > now)},
             'blockers': {k: v for k, v in (state.get('blockers') or {}).items() if v.get('status') == 'open'},
             'worktrees': {k: v for k, v in (state.get('worktrees') or {}).items()
                           if v.get('instance_id') == instance or v.get('state') in {'active', 'abandoned'}},
@@ -825,6 +831,13 @@ class ChannelSession:
         # The state is supplied separately on every turn; never rely on transcript replay.
         return ('\nCHANNEL RUNTIME CONTEXT (authoritative journal for this task; reported facts retain provenance):\n'
                 + self.compact_state(state))
+
+    @property
+    def execution_policy(self):
+        if self.scheduler:
+            for_assignment = getattr(self.scheduler, 'policy_for', None)
+            return for_assignment(self.scheduler_assignment) if for_assignment else self.scheduler.execution_policy
+        return None
 
     @property
     def direct_execution(self):
@@ -987,12 +1000,15 @@ class ChannelSession:
             return self.compact_state(result['state'])
         return json.dumps(result, sort_keys=True)
 
-    def guard(self, name, arguments):
+    def guard(self, name, arguments, *, runner=None):
         if self.terminal:
             raise ModelError('DISPATCH_TERMINAL', 'This dispatch is terminal and executes nothing more')
         if name not in {'Bash', 'Write', 'Edit'}:
             return
         if name == 'Bash':
+            self.publication_command = None
+            self.publication_target = None
+            self._commit_observations = {}
             command = str(arguments.get('command', ''))
             profile = self.runtime_profile or {}
             if profile:
@@ -1006,8 +1022,6 @@ class ChannelSession:
                 from .publication_scope import COMMIT_MAKERS, PUSH
                 if not profile.get('git_write', True) and (COMMIT_MAKERS.search(command) or PUSH.search(command)):
                     raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'This dispatch has no git_write')
-            if not self.direct_execution:
-                self.check_publication(command)
             if self.identity:
                 from .deploy_methods import refuse_local_deploy
                 folder = self._command_dir(command)
@@ -1043,7 +1057,11 @@ class ChannelSession:
         # Bash runs in a leading `cd <dir>` or `--prefix <dir>`, otherwise the workspace root.
         # A lease on that directory is enough. Do not demand a lease on the whole workspace.
         if name == 'Bash':
-            target = bash_workdir(str(arguments.get('command', '')), self.identity.workspace)
+            from . import publication_scope as scope
+            git_targets = [] if self.direct_execution else [
+                str(folder) for folder, argv in scope.git_segments(command, self.identity.workspace)
+                if argv[0] in scope.COMMIT_OPERATIONS | {'push'}]
+            target = git_targets[0] if git_targets else bash_workdir(command, self.identity.workspace)
         else:
             target = str((Path(self.identity.workspace) / arguments.get('file_path', '')).resolve())
         try:
@@ -1069,6 +1087,11 @@ class ChannelSession:
             if foreign and affected:
                 raise ModelError('WORKTREE_OWNED', 'Explicit worktree adoption/reconciliation required')
         self.last_check = time.monotonic()
+        if name == 'Bash' and not self.direct_execution:
+            for extra in dict.fromkeys(git_targets[1:]):
+                if extra != target and self._covering_check(extra) is None:
+                    raise ModelError('WRITE_LEASE_REQUIRED', 'Each Git repository needs a covering write lease')
+            self.check_publication(command, runner=runner)
 
     _DEAD_LEASE = {'LEASE_RECOVERY_REQUIRED', 'LEASE_NOT_FOUND', 'LEASE_OWNER_MISMATCH'}
 
@@ -1171,6 +1194,9 @@ class ChannelSession:
         """Refuse a push that would publish commits of another task (PUBLICATION_SCOPE_CONFLICT)."""
         from . import publication_scope as scope
         query = runner or scope.git
+        if not self.direct_execution:
+            self._check_legacy_publication(command, query)
+            return
         if scope.COMMIT_MAKERS.search(command or ''):
             # Remember HEAD so the commits this command creates are attributed to this task.
             folder = self._command_dir(command)
@@ -1202,7 +1228,7 @@ class ChannelSession:
             if not pending or not pending['commits']:
                 continue
             state = state or self.call('snapshot')['state']
-            foreign = scope.foreign_commits(pending['commits'], state, '' if self.direct_execution else self.assignment)
+            foreign = scope.foreign_commits(pending['commits'], state)
             if not foreign:
                 continue
             try:
@@ -1214,13 +1240,107 @@ class ChannelSession:
                         self.binding['channel_id'], self.binding['dispatch_id'], remote, dst, len(foreign))
             if self.direct_execution:
                 raise ModelError('PUBLICATION_SCOPE_CONFLICT', 'Push only commits owned by this task from a clean branch')
-            raise ModelError('PUBLICATION_SCOPE_CONFLICT', scope.conflict_message(repo, foreign, remote, dst))
         self._direct_push_targets = candidates
+
+    def _check_legacy_publication(self, command, query):
+        from . import publication_scope as scope
+
+        self.publication_command = None
+        self.publication_target = None
+        self._commit_observations = {}
+        self._flush_commit_observations()
+        invocations = list(scope.git_segments(command, self.identity.workspace))
+        if scope.PUSH.search(command) or any(argv[0] == 'push' for _, argv in invocations):
+            folder, remote, src, dst = scope.legacy_push(command, self.identity.workspace)
+            if self.runtime_profile and not self.runtime_profile.get('network_access', True):
+                raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'Pushing requires authorized network access')
+            repository = scope.repository(folder, query)
+            destination = scope.destination_id(folder, remote, query)
+            pending = scope.unpublished(folder, remote, src, dst, runner=query, existing_branch=True)
+            if not repository or not destination or pending is None:
+                raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Cannot verify a fast-forward update to the named remote branch')
+            if not pending['commits']:
+                # A retry after success is a no-op, including after a runtime restart.
+                self.publication_command = 'true'
+                return
+            publication = {'repository': repository, 'destination': destination, 'target': f'{remote}/{dst}',
+                           'base': pending['base'], 'candidate': pending['candidate'],
+                           'commits': [sha for sha, _ in pending['commits']]}
+            result = self.call('publication_scope', publication=publication)
+            if result.get('authorized') is not True:
+                decision = result.get('decision')
+                self.pending_user_decision = decision['id'] if decision and decision['status'] == 'PENDING' else None
+                raise ModelError('PUBLICATION_SCOPE_CONFLICT', scope.conflict_message(
+                    result.get('foreign', []), remote, dst, decision))
+            self.pending_user_decision = None
+            ref = 'refs/heads/' + dst
+            # The candidate is pinned and already proved a fast-forward of the expected base.
+            self.publication_command = shlex.join([
+                'git', '-C', str(folder), 'push', '--no-follow-tags', '--recurse-submodules=no',
+                f"--force-with-lease={ref}:{pending['base']}", remote, pending['candidate'] + ':' + ref,
+            ])
+            self.publication_target = (folder, remote, dst, pending['candidate'])
+            return
+        roots = lease_roots(self.identity)
+        for folder, argv in invocations:
+            if argv[0] in scope.COMMIT_OPERATIONS and folder not in self._commit_observations and _inside(folder, roots):
+                repository = scope.repository(folder, query)
+                if repository:
+                    previous = query(folder, 'rev-parse', '--verify', 'HEAD')
+                    reflog = scope.commit_reflog(folder, query)
+                    self._commit_observations[folder] = (repository, previous, reflog if previous else [])
+
+    def _commit_outbox_key(self):
+        if self.delegation and self.completion_store and self.binding.get('task_id') and self.binding.get('task_revision'):
+            return json.dumps([self.binding[key] for key in ('channel_id', 'workflow_id', 'task_id', 'task_revision')])
+        return None
+
+    def _flush_commit_observations(self):
+        key = self._commit_outbox_key()
+        if key:
+            with self.completion_store.connection() as db:
+                db.executemany('INSERT OR IGNORE INTO coordination_commit_outbox VALUES (?,?)',
+                               [(key, json.dumps(item)) for item in self._pending_commits])
+                pending = db.execute('SELECT payload FROM coordination_commit_outbox WHERE task_key=? ORDER BY rowid',
+                                     (key,)).fetchall()
+            self._pending_commits.clear()
+            for row in pending:
+                self.call('commit', **json.loads(row['payload']))
+                with self.completion_store.connection() as db:
+                    db.execute('DELETE FROM coordination_commit_outbox WHERE task_key=? AND payload=?',
+                               (key, row['payload']))
+        else:
+            while self._pending_commits:
+                self.call('commit', **self._pending_commits[0])
+                self._pending_commits.pop(0)
+
+    def _after_legacy_bash(self, query):
+        from . import publication_scope as scope
+
+        target, self.publication_target = self.publication_target, None
+        if target:
+            folder, remote, dst, expected = target
+            if scope.remote_head(folder, remote, dst, query) == expected:
+                self.publication_results.append((f'{remote}/{dst}', expected))
+        observations, self._commit_observations = self._commit_observations, {}
+        for folder, (repository, previous, before) in observations.items():
+            if scope.repository(folder, query) != repository:
+                continue
+            for sha in scope.created_commits(before, scope.commit_reflog(folder, query)):
+                if sha != previous:
+                    self._pending_commits.append({'repository': repository, 'sha': sha, 'before': previous,
+                                                  'observed_dispatch_id': self.binding['dispatch_id']})
+                    previous = sha
+        if self._pending_commits:
+            self._flush_commit_observations()
 
     def after_bash(self, command, *, runner=None):
         """Attribute commits a successful command created to this dispatch's task revision."""
         from . import publication_scope as scope
         query = runner or scope.git
+        if not self.direct_execution:
+            self._after_legacy_bash(query)
+            return
         if runner and scope.PUSH.search(command or ''):
             for repo, remote, dst, expected in self._direct_push_targets:
                 if scope.remote_head(repo, remote, dst, runner) == expected:
@@ -1384,7 +1504,10 @@ class ChannelSession:
     def publish_task_folder(self, text):
         """TAGGY-3532 merge-on-publish: a write turn's committed work goes straight to main."""
         from . import task_workspace
-        if self.scheduler and not self.scheduler.execution_policy.publish_task_workspace:
+        if self.publication_results:
+            evidence = '\n'.join(f'- {target} at {sha}' for target, sha in self.publication_results)
+            return f'{text}\n\nPublication verified (runtime):\n{evidence}\nDeployment requires separate verification.'
+        if self.execution_policy and not self.execution_policy.publish_task_workspace:
             return text
         folder = self._task_folder()
         if not folder or not task_workspace.enabled():
@@ -1403,7 +1526,7 @@ class ChannelSession:
     def _retire_if_done(self, finished):
         """Delete the task folder once the task is DONE and everything in it is on main."""
         from . import task_workspace
-        if self.scheduler and not self.scheduler.execution_policy.publish_task_workspace:
+        if self.direct_execution:
             return
         folder = self._task_folder()
         task = ((finished or {}).get('state') or {}).get('task') or {}

@@ -1,10 +1,5 @@
-"""A push publishes only the current task's commits.
-
-remote main = A, task X commit = B (created by this dispatch), unrelated unpublished
-commit C (another task / another person) on top: pushing C must stop with
-PUBLICATION_SCOPE_CONFLICT unless Manager explicitly named C, and a clean cherry-picked
-branch of B alone publishes fine.
-"""
+"""Publication tests use only disposable Git remotes."""
+from dataclasses import replace
 import subprocess
 
 import pytest
@@ -17,12 +12,23 @@ from test_channel_coordination import Journal
 
 
 class OwnershipJournal(Journal):
+    def __init__(self):
+        super().__init__()
+        self.owners = {}
+        self.approvals = set()
+
     def __call__(self, body):
         if body['op'] == 'commit':
             self.calls.append(body)
-            owners = self.state.setdefault('commit_owners', {})
-            owners.setdefault(body['sha'], {'task_revision': self.state['task_revision'], 'dispatch_id': body['dispatch_id']})
-            return {'owner': owners[body['sha']], 'state': self.state}
+            self.owners.setdefault((body['repository'], body['sha']), self.state['task_revision'])
+            return {'state': self.state}
+        if body['op'] == 'publication_scope':
+            self.calls.append(body)
+            publication = body['publication']
+            foreign = [{'sha': sha, 'owner': 'no recorded provenance'} for sha in publication['commits']
+                       if self.owners.get((publication['repository'], sha)) != self.state['task_revision']]
+            authorized = not foreign or tuple(publication['commits']) in self.approvals
+            return {'authorized': authorized, 'foreign': foreign, 'state': self.state}
         return super().__call__(body)
 
 
@@ -45,13 +51,13 @@ def repo(tmp_path):
     return work
 
 
-def session_for(work, journal, assignment='Push the verified fix.'):
+def session_for(work, journal, turn='d'):
     identity = Identity('runtime', 'codex', model='t', strategy='api_agent', workspace=str(work), home=str(work.parent),
                         sandbox='workspace-write', api_base_url='http://unused', api_key_env='K')
-    session = ChannelSession({'channel_id': 'c', 'dispatch_id': 'd', 'instance_id': 'ai_git:1', 'workflow_id': 'workflow'},
+    session = ChannelSession({'channel_id': 'c', 'dispatch_id': turn, 'instance_id': f'ai_git:{turn}', 'workflow_id': 'workflow'},
                              'ai_git', 'Bearer test-only', client=journal)
     session.start(identity, 'published', 'git_agent')
-    session.assignment = assignment
+    session.lease_id = 'held'
     return session
 
 
@@ -68,7 +74,7 @@ def test_unrelated_ancestry_stops_the_push(repo):
     journal = OwnershipJournal()
     session = session_for(repo, journal)
     task_commit = commit_as_task(session, repo, 'B: task X fix')
-    assert journal.state['commit_owners'][task_commit]['task_revision'] == '1'
+    assert journal.owners[(str(repo), task_commit)] == '1'
     (repo / 'other.txt').write_text('c\n')
     run(repo, 'git', 'add', 'other.txt')
     run(repo, 'git', 'commit', '-qm', 'C: TAGGY-3515 unrelated menu change')   # not made by this task
@@ -76,9 +82,9 @@ def test_unrelated_ancestry_stops_the_push(repo):
     with pytest.raises(ModelError) as error:
         session.guard('Bash', {'command': 'git push origin main'})
     assert error.value.code == 'PUBLICATION_SCOPE_CONFLICT'
-    assert unrelated[:12] in str(error.value) and task_commit[:12] not in str(error.value)
+    assert unrelated in str(error.value) and task_commit not in str(error.value)
     recorded = next(c for c in journal.calls if c['op'] == 'publication_scope')
-    assert [c['sha'] for c in recorded['commits']] == [unrelated] and recorded['target'] == 'origin/main'
+    assert recorded['publication']['commits'] == [task_commit, unrelated]
     assert run(repo, 'git', 'ls-remote', 'origin', 'main').split()[0] != unrelated   # nothing was pushed
 
 
@@ -97,7 +103,7 @@ def test_clean_cherry_picked_branch_publishes(repo):
     session.guard('Bash', {'command': 'git push origin publish/x:main'})   # no conflict: reaches the lease check
 
 
-def test_manager_named_bundle_is_allowed(repo):
+def test_chat_text_cannot_authorize_a_bundle(repo):
     journal = OwnershipJournal()
     session = session_for(repo, journal)
     commit_as_task(session, repo, 'B: task X fix')
@@ -105,15 +111,16 @@ def test_manager_named_bundle_is_allowed(repo):
     unrelated = run(repo, 'git', 'rev-parse', 'HEAD')
     session.assignment = f'@Git Agent push main. Bundling {unrelated[:7]} (TAGGY-3515) is approved.'
     session.lease_id = 'held'
-    session.guard('Bash', {'command': 'git push origin HEAD:main'})
+    with pytest.raises(ModelError, match=unrelated):
+        session.guard('Bash', {'command': 'git push origin HEAD:main'})
 
 
 def test_commit_owned_by_an_older_revision_is_foreign():
     state = {'task_revision': '3', 'commit_owners': {'b' * 40: {'task_revision': '2'}}, 'task': {'facts': {}}}
-    foreign = scope.foreign_commits([('b' * 40, 'old fix')], state, '')
+    foreign = scope.foreign_commits([('b' * 40, 'old fix')], state)
     assert foreign and foreign[0]['owner'] == 'task revision 2'
     state['task']['facts']['implementation_sha'] = 'b' * 40
-    assert scope.foreign_commits([('b' * 40, 'old fix')], state, '') == []
+    assert scope.foreign_commits([('b' * 40, 'old fix')], state) == []
 
 
 def test_push_all_is_refused(repo):
@@ -123,19 +130,171 @@ def test_push_all_is_refused(repo):
 
 
 def test_pulled_commits_are_not_attributed_to_the_task(repo):
-    """A merge/pull brings other people's commits into HEAD; they keep their own (older) committer time."""
+    """A fast-forward must not claim already existing commits, even when they are recent."""
     journal = OwnershipJournal()
     session = session_for(repo, journal)
     run(repo, 'git', 'checkout', '-q', '-b', 'other')
-    subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'C: someone else'], cwd=repo, check=True,
-                   env={**__import__('os').environ, 'GIT_COMMITTER_DATE': '2020-01-01T00:00:00Z',
-                        'GIT_AUTHOR_DATE': '2020-01-01T00:00:00Z'})
+    run(repo, 'git', 'commit', '-q', '--allow-empty', '-m', 'C: someone else')
     foreign = run(repo, 'git', 'rev-parse', 'HEAD')
     run(repo, 'git', 'checkout', '-q', 'main')
     command = 'git merge -q --ff-only other'
     session.check_publication(command)
     run(repo, 'git', 'merge', '-q', '--ff-only', 'other')
     session.after_bash(command)
-    assert foreign not in journal.state.get('commit_owners', {})
+    assert (str(repo), foreign) not in journal.owners
     with pytest.raises(ModelError):
         session.guard('Bash', {'command': 'git push origin main'})
+
+
+def test_successor_publishes_commits_made_with_git_c(repo):
+    journal = OwnershipJournal()
+    for turn in ('first turn', 'second turn'):
+        session = session_for(repo, journal, turn=turn)
+        session.identity = replace(session.identity, workspace=str(repo.parent))
+        command = f'git -C "{repo}" commit --allow-empty -qm "{turn}"'
+        session.check_publication(command)
+        run(repo, 'git', 'commit', '--allow-empty', '-qm', turn)
+        session.after_bash(command)
+    successor = session_for(repo, journal, turn='third')
+    successor.lease_id = 'held'
+    successor.guard('Bash', {'command': 'git push origin main'})
+    run(repo, 'sh', '-c', successor.publication_command)
+    successor.after_bash('git push origin main')
+    expected = run(repo, 'git', 'rev-parse', 'HEAD')
+    assert successor.publication_results == [('origin/main', expected)]
+    successor.guard('Bash', {'command': 'git status --short'})
+    assert successor.publication_command is None
+    assert run(repo, 'git', 'ls-remote', 'origin', 'refs/heads/main').split()[0] == expected
+    successor.guard('Bash', {'command': 'git push origin main'})
+    assert successor.publication_command == 'true'
+    assert len([call for call in journal.calls if call['op'] == 'publication_scope']) == 1
+
+
+def test_fixture_git_and_durable_journal_across_turns(repo, tmp_path, monkeypatch):
+    """Run with the Chat API source on PYTHONPATH to exercise both services."""
+    coordination = pytest.importorskip('subjective_chat_api.coordination')
+    from subjective_chat_api.db import Database
+    from subjective_chat_api.repository import ChatRepository
+
+    monkeypatch.setenv('COLLABORATION_EXECUTION_MODE', 'legacy_multi_agent')
+    database = Database(str(tmp_path / 'chat.db'))
+    channel = ChatRepository(database).create_conversation('group', 'owner')['id']
+    journal = coordination.ChannelCoordination(database)
+    journal.mutate(channel, 'owner', {'op': 'enable', 'enabled': True}, manager=True, human=True)
+
+    def agent(assignment):
+        dispatch = journal.mutate(channel, 'owner', {
+            'op': 'dispatch', 'agent_id': 'ai_claude', 'assignment': assignment,
+        }, human=True, manager=True)
+        binding = journal.binding(dispatch['state'], dispatch['dispatch'])
+        session = ChannelSession(binding, 'ai_claude', '', client=lambda body: journal.mutate(
+            channel, 'ai_claude', {**body, '_runtime': True}))
+        identity = Identity('runtime', 'claude', model='claude', strategy='api_agent', workspace=str(tmp_path),
+                            home=str(tmp_path), sandbox='workspace-write', api_base_url='http://unused', api_key_env='K')
+        session.start(identity, 'published', 'coder_agent')
+        session.auto_acquire = True
+        return session
+
+    def bash(session, command):
+        session.guard('Bash', {'command': command})
+        result = run(tmp_path, 'sh', '-c', session.publication_command or command)
+        session.after_bash(command)
+        return result
+
+    website_remote = tmp_path / 'website.git'
+    website = tmp_path / 'Website with spaces'
+    assert scope.PUSH.search(f'git -C "{website}" -c push.followTags=true push origin main')
+    run(tmp_path, 'git', 'clone', '-q', '--bare', str(repo), str(website_remote))
+    run(tmp_path, 'git', 'clone', '-q', str(website_remote), str(website))
+
+    def commit_command(directory, subject):
+        return (f'git -C "{directory}" -c user.name=Fixture -c user.email=fixture@example.invalid '
+                f'commit --allow-empty -qm "{subject}"')
+
+    for directory in (repo, website):
+        run(directory, 'git', 'config', 'user.name', 'Fixture')
+        run(directory, 'git', 'config', 'user.email', 'fixture@example.invalid')
+
+    first = agent('TAGGY-3554 country access')
+    bash(first, f'git -C "{repo}" commit --allow-empty -qm country')
+    country = run(repo, 'git', 'rev-parse', 'HEAD')
+    first.finish('completed')
+
+    database.close()
+    database = Database(str(tmp_path / 'chat.db'))
+    journal = coordination.ChannelCoordination(database)
+    second = agent('Select newest version')
+    bash(second, f'git -C "{repo}" commit --allow-empty -qm version')
+    second.tool('acquire', {'repository': str(website), 'paths': ['.'], 'mode': 'write'})
+    bash(second, commit_command(website, 'website'))
+    second.finish('completed')
+
+    third = agent('Publish both repositories')
+    for directory in (repo, website):
+        third.tool('acquire', {'repository': str(directory), 'paths': ['.'], 'mode': 'write'})
+        command = f'git -C "{directory}" push origin main'
+        bash(third, command)
+        assert run(directory, 'git', 'ls-remote', 'origin', 'refs/heads/main').split()[0] == run(directory, 'git', 'rev-parse', 'HEAD')
+    assert [sha for _, sha in third.publication_results]
+    assert journal.db.query_one('SELECT dispatch_id FROM coordination_commit_provenance WHERE sha=?',
+                                (country,))['dispatch_id'] == first.binding['dispatch_id']
+    third.finish('completed')
+
+    for subject in ('unrecorded country', 'unrecorded version'):
+        run(repo, 'sh', '-c', commit_command(repo, subject))
+    publisher = agent('Publish specific unrecorded commits')
+    command = f'git -C "{repo}" push origin main'
+    with pytest.raises(ModelError, match='PENDING'):
+        bash(publisher, command)
+    decision_id = publisher.pending_user_decision
+    assert decision_id
+    publisher.finish('blocked', 'PUBLICATION_SCOPE_CONFLICT')
+    journal.mutate(channel, 'owner', {'op': 'resolve_decision', 'id': decision_id,
+                                   'status': 'RESOLVED', 'answer': 'APPROVE'}, manager=True, human=True)
+    resumed = agent('Continue approved publication')
+    bash(resumed, command)
+    assert len(resumed.publication_results) == 1
+    bash(resumed, command)
+    assert len(resumed.publication_results) == 1
+    resumed.finish('completed')
+    database.close()
+
+
+def test_observed_commit_is_replayed_after_callback_outage(repo, tmp_path, monkeypatch):
+    from subjective_devagents_fastapi import channel_coordination
+    from subjective_devagents_fastapi.language_models.store import TurnStore
+
+    monkeypatch.setattr(channel_coordination, 'CALL_BACKOFF', ())
+    journal = OwnershipJournal()
+    store = TurnStore(tmp_path / 'turns.db')
+
+    def attach(session):
+        session.binding.update(task_id='TAGGY-3554', task_revision='1')
+        session.delegation = {'runtime': 'fixture'}
+        session.completion_store = store
+
+    turn = session_for(repo, journal, turn='first')
+    attach(turn)
+
+    def unavailable(body):
+        if body['op'] == 'commit':
+            raise ModelError('coordination_unavailable', 'Fixture outage')
+        return journal(body)
+
+    turn._client = unavailable
+    command = 'git commit --allow-empty -qm country'
+    turn.guard('Bash', {'command': command})
+    run(repo, 'sh', '-c', command)
+    with pytest.raises(ModelError, match='Fixture outage'):
+        turn.after_bash(command)
+    assert not journal.owners
+
+    successor = session_for(repo, journal, turn='second')
+    attach(successor)
+    successor.guard('Bash', {'command': 'git push origin main'})
+    expected = run(repo, 'git', 'rev-parse', 'HEAD')
+    assert journal.owners[(str(repo), expected)] == '1'
+    observation = next(call for call in journal.calls if call['op'] == 'commit')
+    assert observation['dispatch_id'] == 'second' and observation['observed_dispatch_id'] == 'first'
+    with store.connection() as database:
+        assert not database.execute('SELECT 1 FROM coordination_commit_outbox').fetchall()

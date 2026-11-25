@@ -1,19 +1,7 @@
-"""Publication scope: a push publishes the current task's commits, not whatever is in ancestry.
-
-Production 2026-11-16: a Git agent pushed the verified fix and, because it sat on top of
-another person's unpublished TAGGY-3515 commit, published that one too (Manager had cited
-a different SHA for it). The runtime now owns this check instead of the prompt:
-
-* commits created by a coordinated dispatch are recorded in the chat journal
-  (``commit`` op -> ``commit_owners[sha] = task revision``);
-* before ``git push`` the range ``<remote>/<branch>..<candidate>`` (merges excluded) is
-  computed; every commit must belong to the current task revision, be one of its canonical
-  SHAs, or be named explicitly in the assignment (Manager's decision to bundle it);
-* anything else stops the push with ``PUBLICATION_SCOPE_CONFLICT`` and the list of
-  foreign commits, so the agent publishes a clean cherry-picked branch or asks Manager.
-"""
+"""Git observations and publication range checks for coordinated dispatches."""
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
 import subprocess
@@ -21,10 +9,12 @@ from pathlib import Path
 
 from .language_models.contracts import ModelError
 
-PUSH = re.compile(r'\bgit\b((?:\s+-C\s+\S+|\s+-c\s+\S+)*)\s+push\b([^;&|\n]*)')
-COMMIT_MAKERS = re.compile(r'\bgit\b(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+(?:commit|cherry-pick|merge|rebase|am|revert|pull)\b')
+_GIT_OPTIONS = r"""(?:\s+-[Cc]\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))*"""
+PUSH = re.compile(rf'\bgit\b({_GIT_OPTIONS})\s+push\b([^;&|\n]*)')
+COMMIT_MAKERS = re.compile(rf'\bgit\b{_GIT_OPTIONS}\s+(?:commit|cherry-pick|merge|rebase|am|revert|pull)\b')
 _VALUED = {'--repo', '--receive-pack', '--exec', '-o', '--push-option', '--signed'}
 MAX_RANGE = 200
+COMMIT_OPERATIONS = {'commit', 'cherry-pick', 'merge', 'rebase', 'am', 'revert', 'pull'}
 
 
 def git(cwd, *args, timeout=15):
@@ -46,6 +36,102 @@ def _directory(prefix, workdir):
             path = Path(tokens[index + 1])
             folder = path if path.is_absolute() else folder / path
     return folder
+
+
+def git_segments(command, workspace):
+    """Find literal Git invocations with the directory in effect for each segment."""
+    from .channel_coordination import _cd_destination, _split_shell
+
+    folder = Path(workspace)
+    for part, separator in _split_shell(command):
+        try:
+            tokens = shlex.split(part)
+        except ValueError:
+            return
+        if not tokens:
+            continue
+        if tokens[0] == 'cd':
+            destination = _cd_destination(tokens)
+            if not destination or separator not in {'&&', ';'}:
+                return
+            folder = (folder / destination).resolve()
+            continue
+        if Path(tokens[0]).name != 'git':
+            continue
+        tokens = tokens[1:]
+        git_folder = folder
+        while len(tokens) >= 2:
+            option, value = tokens[:2]
+            if option == '-C' and not any(char in value for char in '$`~*?[]'):
+                git_folder = (git_folder / value).resolve()
+            elif option != '-c' or value.partition('=')[0].lower() not in {'user.name', 'user.email', 'commit.gpgsign'}:
+                break
+            tokens = tokens[2:]
+        if tokens:
+            yield git_folder, tokens
+
+
+def legacy_push(command, workspace):
+    """A single literal ref update. Resolve the exact source before running Bash."""
+    from .channel_coordination import _split_shell
+
+    segments = [(part, separator) for part, separator in _split_shell(command) if part]
+    invocations = list(git_segments(command, workspace))
+    if (not segments or len(invocations) != 1 or not all(
+            re.match(r'^cd\s+', part) and separator == '&&' for part, separator in segments[:-1])
+            or re.search(r'[&<>`$(){}\\]|\s-c\s', segments[-1][0])):
+        raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Run git push as a separate command with one literal remote branch')
+    folder, tokens = invocations[0]
+    if tokens[:1] != ['push'] or len(tokens) != 3:
+        raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Use git push origin <branch> or git push origin <source>:<branch>')
+    remote, refspec = tokens[1:]
+    source, _, destination = refspec.partition(':')
+    destination = re.sub(r'^refs/heads/', '', destination or source)
+    if (not re.fullmatch(r'[A-Za-z0-9_.-]+', remote) or remote.startswith('-')
+            or any(not re.fullmatch(r'[A-Za-z0-9_./-]+', ref) or ref.startswith('-') or ref.startswith('refs/')
+                   for ref in (source.removeprefix('refs/heads/'), destination))
+            or refspec.endswith(':') or (destination in {'HEAD', '@'})):
+        raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Push a single branch without force, deletion, or extra refs')
+    return folder, remote, source, destination
+
+
+def repository(folder, query):
+    root = query(folder, 'rev-parse', '--show-toplevel')
+    if not root:
+        return None
+    common = query(folder, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    # Linked worktrees of a regular clone share the main checkout's Git directory.
+    if common and Path(common).name == '.git':
+        return str(Path(common).resolve().parent)
+    return str(Path(root).resolve())
+
+
+def commit_reflog(folder, query):
+    listing = query(folder, 'reflog', '-n', str(MAX_RANGE + 1), '--format=%H%x09%gs', 'HEAD')
+    return listing.splitlines() if listing is not None else None
+
+
+def created_commits(before, after):
+    """Only new reflog entries from Git's commit-producing operations count."""
+    if before is None or after is None:
+        return []
+    if before:
+        # Require continuity with the pre-command reflog. The bounded window can slide.
+        overlap = next((index for index in range(len(after)) if after[index:] == before[:len(after) - index]), None)
+        if overlap is None:
+            return []
+        after = after[:overlap]
+    created = []
+    for line in reversed(after):
+        sha, _, action = line.partition('\t')
+        if re.match(r'^(?:commit(?: \([^)]*\))?|cherry-pick|revert|am): ', action):
+            created.append(sha)
+    return list(dict.fromkeys(created))
+
+
+def destination_id(folder, remote, query):
+    url = query(folder, 'remote', 'get-url', '--push', '--all', remote)
+    return hashlib.sha256(url.encode()).hexdigest() if url and '\n' not in url else None
 
 
 def push_targets(command, workdir, *, strict=False):
@@ -91,7 +177,7 @@ def push_targets(command, workdir, *, strict=False):
     return targets
 
 
-def unpublished(folder, remote, src, dst, *, runner=None):
+def unpublished(folder, remote, src, dst, *, runner=None, existing_branch=False):
     """Commits the push would publish. The direct path uses the fenced Git runner."""
     query = runner or git
     candidate = query(folder, 'rev-parse', '--verify', '-q', src + '^{commit}')
@@ -100,7 +186,7 @@ def unpublished(folder, remote, src, dst, *, runner=None):
     if runner:
         # Check the actual destination in the same identity that will push.
         base = remote_head(folder, remote, dst, runner)
-        if base == '':
+        if base == '' and not existing_branch:
             output = runner(folder, 'ls-remote', remote, 'HEAD') or ''
             sha, _, ref = output.partition('\t')
             base = sha if ref == 'HEAD' and re.fullmatch(r'[0-9a-f]{40,64}', sha) else None
@@ -139,14 +225,13 @@ def remote_head(folder, remote, dst, runner):
     return sha if observed_ref == ref and re.fullmatch(r'[0-9a-f]{40,64}', sha) else None
 
 
-def foreign_commits(commits, state, assignment):
-    """Commits this task revision does not own and Manager did not name."""
+def foreign_commits(commits, state):
+    """Compatibility check for direct execution."""
     revision = str(state.get('task_revision'))
     owners = state.get('commit_owners') or {}
     facts = ((state.get('task') or {}).get('facts') or {})
     canonical = [sha for sha in [facts.get('implementation_sha'), facts.get('verified_sha'), facts.get('commit_sha')]
                  + list(facts.get('published_sha') or []) if sha]
-    text = assignment or ''
     foreign = []
     for sha, subject in commits:
         owner = owners.get(sha)
@@ -154,17 +239,15 @@ def foreign_commits(commits, state, assignment):
             continue
         if any(sha.startswith(known) or known.startswith(sha) for known in canonical):
             continue
-        if re.search(r'(?<![0-9a-f])' + sha[:7] + r'[0-9a-f]{0,33}(?![0-9a-f])', text):
-            continue    # Manager explicitly listed it in this assignment: an intentional bundle
         foreign.append({'sha': sha, 'subject': subject[:200],
                         'owner': f"task revision {owner['task_revision']}" if owner else 'not created by this task'})
     return foreign
 
 
-def conflict_message(target, foreign, remote, dst):
-    listed = '; '.join(f"{c['sha'][:12]} {c['subject']!r} ({c['owner']})" for c in foreign[:10])
-    more = f' and {len(foreign) - 10} more' if len(foreign) > 10 else ''
-    return (f'Pushing to {remote}/{dst} would also publish {len(foreign)} commit(s) that do not belong to this task: '
-            f'{listed}{more}. Publish only this task: create a branch from {remote}/{dst}, cherry-pick this task\'s '
-            'commits and push that, or report PUBLICATION_SCOPE_CONFLICT to Manager, who can approve bundling '
-            'by naming these SHAs in the assignment.')
+def conflict_message(foreign, remote, dst, decision=None):
+    listed = '; '.join(f"{commit['sha']} ({commit['owner']})" for commit in foreign)
+    message = f'Push to {remote}/{dst} would publish unauthorized commits: {listed}.'
+    if decision:
+        resolution = decision.get('answer', decision['status'])
+        return f"{message} Publication decision {decision['id']}: {resolution}."
+    return f"{message} Publish a branch containing only this task's commits."

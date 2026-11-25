@@ -1181,7 +1181,7 @@ class ApiAgent(ModelStrategy):
         runtime_profile = getattr(coordination, "runtime_profile", None) or {}
         stage = (runtime_profile.get("requirements") or {}).get("stage")
         scoping = stage == "implementation" if stage else getattr(coordination, "agent_role", None) == "coder_agent"
-        policy = getattr(getattr(coordination, "scheduler", None), "execution_policy", None)
+        policy = getattr(coordination, "execution_policy", None)
         direct = bool(policy and policy.direct_prompt)
         if policy and not policy.guard_coder_scoping:
             scoping = False
@@ -1575,7 +1575,8 @@ class ApiAgent(ModelStrategy):
             except ModelError as error:
                 return coordination_refusal(error, name, arguments, emit)
         git_runner = None
-        if name == 'Bash' and getattr(coordination, 'direct_execution', False):
+        from ..channel_coordination import ChannelSession
+        if name == 'Bash' and isinstance(coordination, ChannelSession) and not identity.ssh_host:
             git_deadline = time.monotonic() + timeout
 
             def git_runner(folder, *args):
@@ -1612,9 +1613,12 @@ class ApiAgent(ModelStrategy):
                         return (ModelResult("blocked", text) if coordination.pending_user_decision
                                 else text)
                     return ModelResult("completed", text)
-                coordination.guard(name, arguments)
                 if git_runner:
-                    coordination.check_publication(str(arguments.get("command", "")), runner=git_runner)
+                    coordination.guard(name, arguments, runner=git_runner)
+                    if coordination.direct_execution:
+                        coordination.check_publication(str(arguments.get("command", "")), runner=git_runner)
+                else:
+                    coordination.guard(name, arguments)
             except ModelError as error:
                 if error.code == 'LEASE_CONFLICT' and name in {'Write', 'Edit', 'Bash'}:
                     # A healthy writer of another task owns the target. Retrying cannot help and
@@ -1623,6 +1627,14 @@ class ApiAgent(ModelStrategy):
                     return ModelResult("blocked", "BLOCKED: LEASE_CONFLICT: the write target is leased by another "
                                        "active task.\n" + coordination_refusal(error, name, arguments, emit),
                                        error_code="lease_conflict")
+                if isinstance(coordination, ChannelSession) and not coordination.direct_execution:
+                    if error.code == 'PUBLICATION_SCOPE_CONFLICT':
+                        coordination.blocked = True
+                        return ModelResult('blocked', coordination_refusal(error, name, arguments, emit),
+                                           error_code=error.code)
+                    if error.code == 'coordination_unavailable' and name == 'Bash':
+                        return ModelResult('failed', coordination_refusal(error, name, arguments, emit),
+                                           error_code=error.code)
                 return coordination_refusal(error, name, arguments, emit)
         if name == "AskUser":
             question = str(arguments.get("question") or "").strip()
@@ -1649,7 +1661,9 @@ class ApiAgent(ModelStrategy):
             # Already shown by the tool's own diff; the end-of-turn Bash diff skips it.
             edited.add(os.path.normpath(os.path.join(identity.workspace or "/", str(arguments["file_path"]))))
         try:
-            result = execute_agent_tool(name, arguments, identity, transport, cancelled, timeout, emit)
+            publication_command = getattr(coordination, 'publication_command', None) if name == 'Bash' else None
+            execution_arguments = {**arguments, 'command': publication_command} if publication_command else arguments
+            result = execute_agent_tool(name, execution_arguments, identity, transport, cancelled, timeout, emit)
         except ToolAbort as abort:
             emit("tool_result", {
                 "tool_call_id": call_id, "name": name, "ok": False,
@@ -1661,12 +1675,28 @@ class ApiAgent(ModelStrategy):
             coordination.record_direct_check(str(arguments.get("command", "")), ok)
         if coordination and ok:
             coordination.observed(name, True)
-            if name == "Bash" and getattr(coordination, "after_bash", None):
+        if coordination and name == "Bash" and getattr(coordination, "after_bash", None):
+            if ok or isinstance(coordination, ChannelSession) and not coordination.direct_execution:
                 command = str(arguments.get("command", ""))
-                if git_runner:
-                    coordination.after_bash(command, runner=git_runner)
-                else:
-                    coordination.after_bash(command)
+                verified_before = len(getattr(coordination, 'publication_results', ()))
+                try:
+                    if git_runner:
+                        coordination.after_bash(command, runner=git_runner)
+                    else:
+                        coordination.after_bash(command)
+                except ModelError as error:
+                    refusal = coordination_refusal(error, name, arguments, emit)
+                    if error.code == 'coordination_unavailable':
+                        return ModelResult('failed', refusal, error_code=error.code)
+                    return refusal
+                if publication_command:
+                    if publication_command == 'true':
+                        result = 'Remote branch already contains this exact revision.'
+                    elif len(coordination.publication_results) > verified_before:
+                        target, sha = coordination.publication_results[-1]
+                        result += f"\nPublication verified at {target} ({sha}). Deployment status requires separate evidence."
+                    elif ok:
+                        result += "\nPush reported success. Remote branch confirmation was unavailable."
         emit("tool_result", {
             "tool_call_id": call_id,
             "name": name,
