@@ -1199,8 +1199,7 @@ class ChannelSession:
             return
         if scope.COMMIT_MAKERS.search(command or ''):
             # Remember HEAD so the commits this command creates are attributed to this task.
-            folder = self._command_dir(command)
-            if folder:
+            for folder in self._commit_folders(command):
                 self._heads_before = {**getattr(self, '_heads_before', {}),
                                       folder: (query(folder, 'rev-parse', 'HEAD'), time.time())}
         if not scope.PUSH.search(command or '') or not self.identity:
@@ -1348,13 +1347,32 @@ class ChannelSession:
             self._direct_push_targets = []
         if not scope.COMMIT_MAKERS.search(command or ''):
             return
-        folder = self._command_dir(command)
-        if not folder:
-            return
+        for folder in self._commit_folders(command):
+            if not self._attribute_direct_commits(folder, query):
+                return
+
+    def _commit_folders(self, command):
+        """Repositories the commit-making Git invocations of a command write to.
+
+        `git -C <repo> commit` commits in <repo>, not in the directory the shell runs in.
+        Reading HEAD in the shell's directory instead (the superproject, for a submodule)
+        saw no new commit, so the commit was never attributed and the push that followed
+        was refused as "not created by this task" (production 2026-11-22 and 2026-11-25).
+        """
+        from . import publication_scope as scope
+        folders = [str(folder) for folder, argv in scope.git_segments(command, self.identity.workspace)
+                   if argv and argv[0] in scope.COMMIT_OPERATIONS]
+        if not folders:
+            folder = self._command_dir(command)
+            folders = [folder] if folder else []
+        return list(dict.fromkeys(folders))
+
+    def _attribute_direct_commits(self, folder, query):
+        """Record the commits one command created in `folder`. False when recording failed."""
         before, started = getattr(self, '_heads_before', {}).pop(folder, (None, None))
         head = query(folder, 'rev-parse', 'HEAD')
         if not head or head == before or started is None:
-            return
+            return True
         # Only commits this command wrote: a pull/merge also brings in other people's commits,
         # which keep their older committer time and are never attributed to this task.
         listing = query(folder, 'log', '--no-merges', '--max-count=20', '--format=%H %ct',
@@ -1369,7 +1387,8 @@ class ChannelSession:
                     self.direct_commits.append(sha)
             except ModelError as error:
                 log.warning('Commit ownership not recorded sha=%s code=%s', sha[:12], error.code)
-                return
+                return False
+        return True
 
     def revoked(self):
         if self.terminal:

@@ -115,12 +115,35 @@ def test_chat_text_cannot_authorize_a_bundle(repo):
         session.guard('Bash', {'command': 'git push origin HEAD:main'})
 
 
-def test_commit_owned_by_an_older_revision_is_foreign():
+def test_commit_of_an_earlier_revision_of_the_channel_task_is_publishable():
+    """The agent commits and asks "push?"; the answer opens revision 3 and must not orphan it."""
     state = {'task_revision': '3', 'commit_owners': {'b' * 40: {'task_revision': '2'}}, 'task': {'facts': {}}}
-    foreign = scope.foreign_commits([('b' * 40, 'old fix')], state)
-    assert foreign and foreign[0]['owner'] == 'task revision 2'
+    assert scope.foreign_commits([('b' * 40, 'fix from the previous message')], state) == []
+
+
+def test_commit_nobody_recorded_stays_foreign():
+    state = {'task_revision': '3', 'commit_owners': {}, 'task': {'facts': {}}}
+    foreign = scope.foreign_commits([('b' * 40, 'someone else')], state)
+    assert foreign and foreign[0]['owner'] == 'not created by this task'
     state['task']['facts']['implementation_sha'] = 'b' * 40
-    assert scope.foreign_commits([('b' * 40, 'old fix')], state) == []
+    assert scope.foreign_commits([('b' * 40, 'someone else')], state) == []
+
+
+def test_direct_execution_attributes_a_commit_made_with_git_c(repo):
+    """`git -C <submodule> commit` from the workspace root commits in the submodule."""
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    session.scheduler = SimpleV1()
+    session.identity = replace(session.identity, workspace=str(repo.parent))
+    assert session.direct_execution
+    command = f'git -C "{repo}" commit --allow-empty -qm "direct fix"'
+    session.check_publication(command)
+    run(repo, 'git', 'commit', '--allow-empty', '-qm', 'direct fix')
+    session.after_bash(command)
+    head = run(repo, 'git', 'rev-parse', 'HEAD')
+    assert head in {sha for _, sha in journal.owners}
+    assert session.direct_commits == [head]
 
 
 def test_push_all_is_refused(repo):

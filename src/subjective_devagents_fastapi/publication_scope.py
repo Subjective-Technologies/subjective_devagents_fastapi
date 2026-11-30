@@ -226,21 +226,27 @@ def remote_head(folder, remote, dst, runner):
 
 
 def foreign_commits(commits, state):
-    """Compatibility check for direct execution."""
-    revision = str(state.get('task_revision'))
+    """Compatibility check for direct execution.
+
+    ``commit_owners`` belongs to this channel, and a channel is one task: each revision is
+    the person's next message about it. A commit an agent made in an earlier revision is
+    therefore this task's work. Treating it as foreign refused the most common request in
+    production: the agent commits and asks "push?", the person answers "commit push
+    deploy", that answer opens the next revision, and the push of the agent's own commit
+    was refused with no way to approve it. A commit with no recorded owner (another
+    person's, or another channel's) is still foreign.
+    """
     owners = state.get('commit_owners') or {}
     facts = ((state.get('task') or {}).get('facts') or {})
     canonical = [sha for sha in [facts.get('implementation_sha'), facts.get('verified_sha'), facts.get('commit_sha')]
                  + list(facts.get('published_sha') or []) if sha]
     foreign = []
     for sha, subject in commits:
-        owner = owners.get(sha)
-        if owner and str(owner.get('task_revision')) == revision:
+        if owners.get(sha):
             continue
         if any(sha.startswith(known) or known.startswith(sha) for known in canonical):
             continue
-        foreign.append({'sha': sha, 'subject': subject[:200],
-                        'owner': f"task revision {owner['task_revision']}" if owner else 'not created by this task'})
+        foreign.append({'sha': sha, 'subject': subject[:200], 'owner': 'not created by this task'})
     return foreign
 
 

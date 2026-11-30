@@ -1676,7 +1676,9 @@ class ApiAgent(ModelStrategy):
         if coordination and ok:
             coordination.observed(name, True)
         if coordination and name == "Bash" and getattr(coordination, "after_bash", None):
-            if ok or isinstance(coordination, ChannelSession) and not coordination.direct_execution:
+            # A command can commit and then fail (`git commit -m x && npm test`): the commit
+            # exists either way and must be attributed, or its push is later refused.
+            if ok or isinstance(coordination, ChannelSession):
                 command = str(arguments.get("command", ""))
                 verified_before = len(getattr(coordination, 'publication_results', ()))
                 try:
