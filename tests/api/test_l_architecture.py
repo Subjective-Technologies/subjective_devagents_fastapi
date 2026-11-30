@@ -13,7 +13,7 @@ def _client(monkeypatch, tmp_path, **overrides):
         monkeypatch,
         tmp_path,
         SUBJECTIVE_DEVAGENTS_ARCHITECTURE_ROOT=str(tmp_path / "fs"),
-        **overrides,
+        **{"SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE": None, **overrides},
     )
 
 
@@ -246,3 +246,54 @@ def test_l2_save_is_behind_the_gate(monkeypatch, tmp_path):
         response = client.put("/api/architecture/xmi", json={"xmi_text": MODEL})
     assert response.status_code == 401
     assert not (clone / "architecture").exists()
+
+
+def test_l3_without_a_clone_the_model_lives_in_the_agents_workspace(monkeypatch, tmp_path):
+    """TAGGY-3558: the platform server has no /<company>/<company>; saves were all 404."""
+    workspace = tmp_path / "monorepo"
+    workspace.mkdir()
+    with _client(
+        monkeypatch,
+        tmp_path,
+        SUBJECTIVE_DEVAGENTS_COMPANY_NAME="Subjective Technologies",
+        SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE=str(workspace),
+    ) as client:
+        empty = client.get("/api/architecture/xmi").json()
+        saved = client.put("/api/architecture/xmi", json={"xmi_text": MODEL, "base_sha256": empty.get("sha256", "")})
+        loaded = client.get("/api/architecture/xmi").json()
+        again = client.put("/api/architecture/xmi", json={"xmi_text": MODEL + "\n", "base_sha256": loaded["sha256"]})
+    target = workspace / "architecture" / "subjective-technologies.xmi"
+    assert empty == {"ok": True, "found": False, "path": str(target)}
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["path"] == str(target)
+    assert loaded["found"] is True and loaded["xmi_text"] == MODEL and loaded["sha256"] == saved.json()["sha256"]
+    assert again.status_code == 200 and target.read_text(encoding="utf-8") == MODEL + "\n"
+
+
+def test_l3_an_existing_clone_wins_over_the_workspace(monkeypatch, tmp_path):
+    clone = _clone(tmp_path)
+    workspace = tmp_path / "monorepo"
+    workspace.mkdir()
+    with _client(
+        monkeypatch,
+        tmp_path,
+        SUBJECTIVE_DEVAGENTS_COMPANY_NAME="CardNexia",
+        SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE=str(workspace),
+    ) as client:
+        saved = client.put("/api/architecture/xmi", json={"xmi_text": MODEL})
+    assert saved.status_code == 200
+    assert saved.json()["path"] == str(clone / "architecture" / "cardnexia.xmi")
+    assert not (workspace / "architecture").exists()
+
+
+def test_l3_a_missing_folder_says_which_folder(monkeypatch, tmp_path):
+    with _client(
+        monkeypatch,
+        tmp_path,
+        SUBJECTIVE_DEVAGENTS_COMPANY_NAME="CardNexia",
+        SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE=str(tmp_path / "does-not-exist"),
+    ) as client:
+        response = client.put("/api/architecture/xmi", json={"xmi_text": MODEL})
+    body = response.json()
+    assert response.status_code == 404 and body["error"] == "company_folder_missing"
+    assert str(tmp_path / "fs" / "cardnexia" / "cardnexia") in body["detail"]

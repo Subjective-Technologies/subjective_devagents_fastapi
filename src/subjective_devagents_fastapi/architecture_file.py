@@ -55,6 +55,39 @@ def xmi_path(company_name: str) -> Path | None:
     return base / "architecture" / f"{base.name}.xmi"
 
 
+def _workspace_clone() -> Path | None:
+    """The repository this server's agents work in (SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE).
+
+    The platform server has no /<company>/<company> clone: its company's code is the
+    monorepo checkout its agents are pointed at. Without this, every save there was
+    404 company_folder_missing (TAGGY-3558) because the route never creates folders.
+    """
+    configured = os.environ.get("SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE", "").strip()
+    if not configured:
+        return None
+    folder = Path(configured)
+    if not folder.is_absolute() or folder == Path("/") or not folder.is_dir():
+        return None
+    return folder
+
+
+def model_path(company_name: str) -> Path | None:
+    """Where this server keeps the company's model.
+
+    ``/<company>/<company>/architecture/<company>.xmi`` when that clone exists (a
+    company server). Otherwise, on a server whose agents work in a configured
+    workspace, ``<workspace>/architecture/<company>.xmi``. Reads and saves use the same
+    path, so a model saved here is the one the next load returns.
+    """
+    path = xmi_path(company_name)
+    if path is None or path.parent.parent.is_dir():
+        return path
+    workspace = _workspace_clone()
+    if workspace is None:
+        return path
+    return workspace / "architecture" / path.name
+
+
 def _iso(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(seconds)))
 
@@ -62,7 +95,7 @@ def _iso(seconds: float) -> str:
 def _target(requested_company: str) -> tuple[int, dict] | tuple[str, Path]:
     """(company, path) for this server, or (status, body) refusing the call."""
     company = auth.expected_company_name()
-    path = xmi_path(company)
+    path = model_path(company)
     if path is None:
         return 503, {"ok": False, "error": "company_not_configured"}
     requested = (requested_company or "").strip()
@@ -171,7 +204,13 @@ def write_company_xmi(xmi_text, base_sha256=None, requested_company: str = "") -
     clone = path.parent.parent
     if not clone.is_dir():
         # The company repository is cloned by the dashboard; this route does not create it.
-        return 404, {"ok": False, "error": "company_folder_missing", "path": shown}
+        return 404, {
+            "ok": False,
+            "error": "company_folder_missing",
+            "path": shown,
+            "detail": f"{clone} does not exist on this server; clone the company repository there "
+                      "or set SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE",
+        }
     with _WRITE_LOCK:
         try:
             current = _current_sha(path)
