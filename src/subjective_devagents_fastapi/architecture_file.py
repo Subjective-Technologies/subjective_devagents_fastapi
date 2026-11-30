@@ -26,7 +26,7 @@ from xml.parsers import expat
 from . import auth
 
 MAX_BYTES = 16 * 1024 * 1024
-_UNSAFE = re.compile(r"[^a-z0-9-]+")
+_UNSAFE = re.compile(r"[^a-z0-9_]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # Another model beside the company's, architecture/<name>.xmi: a plain file name.
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -35,8 +35,12 @@ _WRITE_LOCK = threading.Lock()
 
 
 def company_slug(name: str) -> str:
-    """"CardNexia" -> "cardnexia". The slug the company's clone paths use."""
-    slug = _UNSAFE.sub("-", (name or "").strip().lower()).strip("-")
+    """"CardNexia" -> "cardnexia". "Gordon Brothers" -> "gordon_brothers".
+
+    The slug the company's clone paths use. Same rule as company_setup.sh:
+    letters, digits and `_` stay, everything else (spaces, hyphens) becomes `_`.
+    """
+    slug = _UNSAFE.sub("_", (name or "").strip().lower()).strip("_")
     return "" if not slug or ".." in slug else slug[:80]
 
 

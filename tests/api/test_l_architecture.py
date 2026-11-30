@@ -40,7 +40,7 @@ def test_l1_a_missing_file_is_found_false(monkeypatch, tmp_path):
     assert body == {
         "ok": True,
         "found": False,
-        "path": str(tmp_path / "fs" / "acme-corp" / "acme-corp" / "architecture" / "acme-corp.xmi"),
+        "path": str(tmp_path / "fs" / "acme_corp" / "acme_corp" / "architecture" / "acme_corp.xmi"),
     }
 
 
@@ -89,7 +89,10 @@ def test_l1_is_behind_the_gate(monkeypatch, tmp_path):
     assert response.status_code == 401
 
 
-@pytest.mark.parametrize("name,slug", [("CardNexia", "cardnexia"), ("Gordon Brothers", "gordon-brothers"), ("../..", "")])
+@pytest.mark.parametrize(
+    "name,slug",
+    [("CardNexia", "cardnexia"), ("Gordon Brothers", "gordon_brothers"), ("Acme-Corp", "acme_corp"), ("../..", "")],
+)
 def test_l1_company_slug(name, slug):
     from subjective_devagents_fastapi.architecture_file import company_slug
 
@@ -262,7 +265,7 @@ def test_l3_without_a_clone_the_model_lives_in_the_agents_workspace(monkeypatch,
         saved = client.put("/api/architecture/xmi", json={"xmi_text": MODEL, "base_sha256": empty.get("sha256", "")})
         loaded = client.get("/api/architecture/xmi").json()
         again = client.put("/api/architecture/xmi", json={"xmi_text": MODEL + "\n", "base_sha256": loaded["sha256"]})
-    target = workspace / "architecture" / "subjective-technologies.xmi"
+    target = workspace / "architecture" / "subjective_technologies.xmi"
     assert empty == {"ok": True, "found": False, "path": str(target)}
     assert saved.status_code == 200, saved.text
     assert saved.json()["path"] == str(target)
