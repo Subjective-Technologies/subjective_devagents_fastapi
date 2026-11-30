@@ -297,3 +297,34 @@ def test_l3_a_missing_folder_says_which_folder(monkeypatch, tmp_path):
     body = response.json()
     assert response.status_code == 404 and body["error"] == "company_folder_missing"
     assert str(tmp_path / "fs" / "cardnexia" / "cardnexia") in body["detail"]
+
+
+def test_l4_a_named_model_is_saved_beside_the_company_model(monkeypatch, tmp_path):
+    clone = _clone(tmp_path)
+    company = clone / "architecture" / "cardnexia.xmi"
+    company.parent.mkdir()
+    company.write_text(MODEL, encoding="utf-8")
+    other = MODEL.replace('xmi.version="1.2"', 'xmi.version="1.2" name="shop"')
+    with _client(monkeypatch, tmp_path, SUBJECTIVE_DEVAGENTS_COMPANY_NAME="CardNexia") as client:
+        saved = client.put("/api/architecture/xmi", json={"xmi_text": other, "base_sha256": "", "name": "shop.v2.xmi"})
+        again = client.put("/api/architecture/xmi", json={"xmi_text": other + " ", "base_sha256": "", "name": "shop.v2"})
+    assert saved.status_code == 200, saved.text
+    target = clone / "architecture" / "shop.v2.xmi"
+    assert saved.json()["path"] == str(target)
+    assert target.read_text(encoding="utf-8") == other
+    assert company.read_text(encoding="utf-8") == MODEL, "the company model is untouched"
+    # Create-only ("" base) on an existing file is a conflict carrying its sha256.
+    assert again.status_code == 409 and again.json()["sha256"] == saved.json()["sha256"]
+
+
+@pytest.mark.parametrize("name", ["../etc/passwd", "a/b", "/abs", ".hidden", "a..b", "x" * 101, 7, " "])
+def test_l4_only_plain_file_names_are_accepted(monkeypatch, tmp_path, name):
+    clone = _clone(tmp_path)
+    with _client(monkeypatch, tmp_path, SUBJECTIVE_DEVAGENTS_COMPANY_NAME="CardNexia") as client:
+        response = client.put("/api/architecture/xmi", json={"xmi_text": MODEL, "name": name})
+    if name == " ":
+        # Blank means the company's own model.
+        assert response.status_code == 200 and response.json()["path"].endswith("/cardnexia.xmi")
+        return
+    assert response.status_code == 400 and response.json()["error"] == "invalid_name"
+    assert not (clone / "architecture").exists() or not list((clone / "architecture").iterdir())

@@ -28,6 +28,8 @@ from . import auth
 MAX_BYTES = 16 * 1024 * 1024
 _UNSAFE = re.compile(r"[^a-z0-9-]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Another model beside the company's, architecture/<name>.xmi: a plain file name.
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 # One save at a time in this process, so check-then-replace is not interleaved.
 _WRITE_LOCK = threading.Lock()
 
@@ -92,12 +94,39 @@ def _iso(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(seconds)))
 
 
-def _target(requested_company: str) -> tuple[int, dict] | tuple[str, Path]:
-    """(company, path) for this server, or (status, body) refusing the call."""
+def model_name(name) -> str | None:
+    """The file stem for ``architecture/<name>.xmi``: "" for the company's own
+    model, None when ``name`` is not a plain file name (no folders, no ``..``)."""
+    if name is None:
+        return ""
+    if not isinstance(name, str):
+        return None
+    stem = name.strip()
+    if not stem:
+        return ""
+    if stem.lower().endswith(".xmi"):
+        stem = stem[:-4]
+    if not _MODEL_NAME.fullmatch(stem) or ".." in stem:
+        return None
+    return stem
+
+
+def _target(requested_company: str, name: str = "") -> tuple[int, dict] | tuple[str, Path]:
+    """(company, path) for this server, or (status, body) refusing the call.
+
+    ``name`` picks another model in the company's architecture folder,
+    ``architecture/<name>.xmi`` (Subjective UML's code generation saves the model
+    it generates from there); empty is the company's own model.
+    """
     company = auth.expected_company_name()
     path = model_path(company)
     if path is None:
         return 503, {"ok": False, "error": "company_not_configured"}
+    stem = model_name(name)
+    if stem is None:
+        return 400, {"ok": False, "error": "invalid_name"}
+    if stem:
+        path = path.parent / f"{stem}.xmi"
     requested = (requested_company or "").strip()
     if requested and company_slug(requested) != company_slug(company):
         # This server holds one company's files. Another company's model lives on its server.
@@ -174,8 +203,8 @@ def _current_sha(path: Path) -> str | None:
         return None
 
 
-def write_company_xmi(xmi_text, base_sha256=None, requested_company: str = "") -> tuple[int, dict]:
-    """Save the model. (status, body).
+def write_company_xmi(xmi_text, base_sha256=None, requested_company: str = "", name="") -> tuple[int, dict]:
+    """Save the model (or, with ``name``, ``architecture/<name>.xmi``). (status, body).
 
     ``base_sha256`` is the ``sha256`` the editor loaded: the save is refused with 409
     when the file has changed since. ``""`` means "I loaded no file": refused when
@@ -185,7 +214,7 @@ def write_company_xmi(xmi_text, base_sha256=None, requested_company: str = "") -
     reader never sees half a model. The file's mode is kept. The change is not
     committed; the company's agents version the clone.
     """
-    target = _target(requested_company)
+    target = _target(requested_company, name)
     if isinstance(target[0], int):
         return target  # type: ignore[return-value]
     company, path = target

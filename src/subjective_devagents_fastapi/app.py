@@ -963,9 +963,11 @@ ARCHITECTURE_XMI_MAX_BODY = 2 * 16 * 1024 * 1024 + 4096
 async def api_save_architecture_xmi(request: Request, company: str = Query(default="")):
     """Save this company's UML model from Subjective UML.
 
-    Body: ``{"xmi_text": "...", "base_sha256": "<sha256 from the load>", "company": "..."}``.
+    Body: ``{"xmi_text": "...", "base_sha256": "<sha256 from the load>", "company": "...", "name": "..."}``.
     ``base_sha256`` "" means the editor loaded no file; leaving it out overwrites
-    whatever is there. 409 conflict when the file changed since the load, with the
+    whatever is there. ``name`` saves another model beside the company's,
+    ``architecture/<name>.xmi`` (a plain file name; 400 invalid_name otherwise):
+    the code generation wizard saves the model an agent generates from there. 409 conflict when the file changed since the load, with the
     current ``sha256``. The XML must be well-formed and declare no entities.
     """
     from . import architecture_file
@@ -990,6 +992,7 @@ async def api_save_architecture_xmi(request: Request, company: str = Query(defau
         body.get("xmi_text"),
         body.get("base_sha256"),
         requested,
+        body.get("name") or "",
     )
     if status == 200:
         claims = getattr(request.state, "devagents_claims", None) or {}
