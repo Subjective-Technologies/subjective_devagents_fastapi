@@ -892,10 +892,14 @@ class ChannelSession:
                 f"Commit: {commits}\nPush: {pushes}\nDeployment: no verified deployment recorded")
 
     def recoverable_leases(self, same_agent=False):
+        # Write leases only: the Chat API recovers nothing else, and a read lease holds no
+        # work to preserve. Counting them made recovery inspect folders that need not be
+        # repositories (a company server's /<company>/<company>), and that failure
+        # (worktree_observation_failed) stopped every later run of the channel.
         state = self._state or {}
         dispatch = state.get('dispatches', {}).get(self.binding['dispatch_id'], {})
         return [lease for lease in state.get('leases', {}).values()
-                if lease.get('status') in {'recoverable', 'expired'}
+                if lease.get('status') in {'recoverable', 'expired'} and lease.get('mode', 'write') == 'write'
                 and (not same_agent or lease.get('agent_id') == self.actor)
                 and (lease.get('task_id'), lease.get('task_revision')) == (dispatch.get('task_id'), dispatch.get('task_revision'))]
 
@@ -912,7 +916,9 @@ class ChannelSession:
                 capture_output=True, text=True, timeout=10, env={'PATH': '/usr/local/bin:/usr/bin:/bin',
                 'HOME': self.identity.home or self.identity.workspace, 'GIT_OPTIONAL_LOCKS': '0'})
             if result.returncode:
-                raise ModelError('worktree_observation_failed', 'Cannot inspect repository before lease recovery')
+                reason = (result.stderr.strip().splitlines() or ['git exited ' + str(result.returncode)])[0][:200]
+                raise ModelError('worktree_observation_failed',
+                                 f'Cannot inspect repository {location} before lease recovery: {reason}')
             return result.stdout.strip()
         git_dir = Path(git('rev-parse', '--absolute-git-dir'))
         operations = [name for name in ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')

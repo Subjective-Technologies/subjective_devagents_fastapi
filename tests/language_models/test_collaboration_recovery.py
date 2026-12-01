@@ -476,3 +476,29 @@ def test_conflicting_prestart_failure_cannot_finish_later_healthy_winner(system)
     assert state['leases'][winner.lease_id]['status'] == 'active'
     with s.model.store.connection() as db:
         assert db.execute('SELECT count(*) FROM coordination_completions').fetchone()[0] == 0
+
+
+def test_read_lease_on_a_folder_that_is_not_a_repository_does_not_block_recovery(system):
+    # A company server's clone root /<company>/<company> is a lease root but not a
+    # repository (the clone sits one folder down). A dead run's read lease there made
+    # every later run fail with worktree_observation_failed before it started.
+    s = system
+    identity = replace(s.identity, workspace=str(s.tmp_path))
+    first = s.journal.mutate(s.channel, 'owner', {'op': 'dispatch', 'agent_id': 'ai_coder', 'assignment': 'Implement TASK-1',
+                                              'execution': s.execution})['dispatch']
+    coder_a = ChannelSession(ChannelCoordination.binding(s.journal.snapshot(s.channel), first), 'ai_coder', '')
+    coder_a.delegation = dict(coder_a.binding, owner_id='owner')
+    coder_a.start(identity, '20261114000000', 'coder_agent')
+    coder_a.tool('acquire', {'repository': str(s.tmp_path), 'paths': ['.'], 'mode': 'read'})
+    coder_a.tool('acquire', {'repository': str(s.repo), 'paths': ['.']})
+    s.clock[0] += 301
+    successor = s.journal.mutate(s.channel, 'owner', {'op': 'dispatch', 'agent_id': 'ai_coder', 'assignment': 'retry',
+                                                  'execution': s.execution})['dispatch']
+    assert {lease['mode'] for lease in s.journal.snapshot(s.channel)['leases'].values()
+            if lease['status'] in {'recoverable', 'expired'}} == {'read', 'write'}
+    coder_b = ChannelSession(ChannelCoordination.binding(s.journal.snapshot(s.channel), successor), 'ai_coder', '')
+    coder_b.delegation = dict(coder_b.binding, owner_id='owner')
+    coder_b.start(identity, '20261114000000', 'coder_agent')
+    recovered = s.journal.snapshot(s.channel)['leases'][coder_b.lease_id]
+    assert recovered['repository'] == str(s.repo.resolve()) and recovered['mode'] == 'write'
+    assert recovered['inherited_workspace']['repositories'][0]['repository'] == str(s.repo.resolve())
