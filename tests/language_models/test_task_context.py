@@ -56,7 +56,7 @@ class RecordingJournal(Journal):
         return super().__call__(body)
 
 
-def coder_session(root):
+def coder_session(root, server_job=True):
     identity = Identity('runtime', 'codex', model='t', strategy='api_agent', workspace=str(root), home=str(root.parent),
                         sandbox='workspace-write', api_base_url='http://unused', api_key_env='TEST_KEY')
     journal = RecordingJournal()
@@ -64,6 +64,8 @@ def coder_session(root):
                              'ai_coder', 'Bearer test-only', client=journal)
     session.start(identity, 'published', 'coder_agent')
     session.lease_id = 'held'
+    # Delivered as a server job (collaboration.py): the Chat API starts the successor.
+    session.successor_available = server_job
     return identity, session, journal
 
 
@@ -107,6 +109,34 @@ def test_production_scenario_hands_off_with_a_task_scoped_checkpoint(monorepo, m
     budget_chars = 14000 * tc.CHARS_PER_TOKEN
     sizes = [sum(len(tc.text_of(m.get('content'))) for m in request[2]['messages']) for request in proxy.requests]
     assert max(sizes) <= 0.9 * budget_chars
+
+
+def test_a_page_sent_turn_keeps_working_past_the_budget_instead_of_handing_off(monorepo, monkeypatch):
+    """Production conv_fbb087c0 (2026-12-02 13:45 UTC): Claude ran 30 minutes, handed off and
+    the chat said the task "continues automatically". The turn was sent by the page, so the Chat
+    API held no execution envelope, failed the dispatch and started no successor."""
+    root, dashboard, _, _ = monorepo
+    monkeypatch.setenv('TEST_KEY', 'fixture')
+    monkeypatch.setenv('SUBJECTIVE_AGENT_CONTEXT_TOKENS', '14000')
+    identity, session, _ = coder_session(root, server_job=False)
+    session.agent_role = None   # an ordinary chat turn, not a scoped Coder stage
+    events = []
+    script = [completion(content='Reading.', tool_calls=[tool_call('r0', 'Read', file_path=str(dashboard / 'src/file0.ts'))])]
+    script += [completion(content=f'Step {n}: ' + 'analysis ' * 450,
+                          tool_calls=[tool_call(f'b{n}', 'Bash', command=f'cd {dashboard} && cat src/file{n % 12}.ts # check {n}')])
+               for n in range(1, 16)]
+    script += [completion(content='Done: all files reviewed.')]
+    with ScriptedProxy(script) as proxy:
+        result = ApiAgent().run(ModelRequest('t', replace(identity, api_base_url=proxy.url), 'Review the files',
+                                             timeout=30, coordination=session),
+                                lambda kind, data: events.append((kind, data)), lambda: False)
+    assert result.error_code != 'context_handoff', result
+    assert result.status == 'completed' and 'all files reviewed' in result.text, (result.error_code, result.text[:300])
+    kinds = [kind for kind, _ in events]
+    assert kinds.count('context_budget_exceeded_without_successor') == 1
+    # Older tool output is still summarized; the hard MAX_CONTEXT_BYTES guard bounds the rest.
+    assert 'context_compaction' in kinds
+    assert len(proxy.requests) == len(script)
 
 
 def test_provider_context_rejection_is_not_resent(monorepo, monkeypatch):

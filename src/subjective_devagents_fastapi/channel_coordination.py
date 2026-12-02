@@ -492,6 +492,9 @@ class ChannelSession:
         self._state = None
         self.tool_capabilities = set()
         self.delegation = None
+        # True only for a server job: the Chat API holds its execution envelope and starts a
+        # successor after a context handoff. A page-sent turn has no envelope and no successor.
+        self.successor_available = False
         self.scheduler = None
         self.security_policy = ''
         self.direct_checks = []

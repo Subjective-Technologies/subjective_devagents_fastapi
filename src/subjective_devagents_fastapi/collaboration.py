@@ -150,6 +150,7 @@ def _execute_approved(service, job):
         from . import agent_workflow
         channel = ChannelSession(binding, binding['agent_id'], '')
         channel.delegation = {k: claims[k] for k in ('channel_id', 'dispatch_id', 'instance_id', 'workflow_id', 'agent_id', 'owner_id')}
+        channel.successor_available = True
         channel.verification = selected.sandbox == 'read-only' and (selected.test_exec or selected.build_exec)
         channel.scheduler = scheduler
         if scheduler:

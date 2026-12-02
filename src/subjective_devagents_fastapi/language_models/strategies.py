@@ -1357,6 +1357,19 @@ class ApiAgent(ModelStrategy):
                     emit("activity", {"text": f"This turn starts at {tokens} tokens, over the "
                                               f"{budget.max_tokens}-token budget; continuing without a handoff "
                                               f"because a successor would start from the same input"})
+                elif not getattr(coordination, "successor_available", False):
+                    # Only a server job (an execution envelope the Chat API holds) gets a
+                    # successor dispatch. A turn the page sent straight to this service is a
+                    # bare reservation: the Chat API marks it failed and starts nothing, so a
+                    # handoff here ended the work while the chat said it "continues
+                    # automatically" (production conv_fbb087c0, 2026-12-02 13:45 UTC). The
+                    # compaction above keeps this turn bounded; it goes on in place.
+                    if not progress.get("handoff_unavailable"):
+                        progress["handoff_unavailable"] = True
+                        emit("context_budget_exceeded_without_successor",
+                             {"estimated_input_tokens": tokens, "max_context_tokens": budget.max_tokens})
+                        emit("activity", {"text": f"Context passed the {budget.max_tokens}-token budget; "
+                                                  f"older tool output was summarized and the work continues in this turn"})
                 else:
                     # Hand off before the provider limit: the successor starts from the checkpoint,
                     # never from this transcript.
