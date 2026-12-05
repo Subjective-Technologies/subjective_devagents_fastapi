@@ -227,20 +227,22 @@ def test_editor_turn_reads_bound_document_and_returns_patch_without_shell(reques
     control.agent_role = 'architect_agent'
     control.editor_request = ('editor-request', 'company_test', 'person', 'ai_architect', 'conv_test')
     document = {'requestId': 'editor-request', 'documentId': 'uml_test', 'baseRevision': 'rev-a',
-                'format': 'uml.operations.v1', 'text': '<Class xmi:id="class-a" name="Order"/>'}
+                'format': 'uml.operations.v1', 'text': '<Interface xmi:id="scheduler" name="Scheduler"/>'}
 
     def load(*args):
         assert args == control.editor_request
         return document
 
     monkeypatch.setattr(editor_context, 'load_editor_document', load)
-    final = 'Proposed rename.\n```write_at_editor\n{"requestId":"editor-request"}\n```'
+    patch = {key: value for key, value in document.items() if key != 'text'}
+    patch.update(version=1, patch=[{'kind': 'updateElement', 'id': 'scheduler', 'changes': {'name': 'MyScheduler'}}])
+    final = 'Proposed rename.\n```write_at_editor\n' + json.dumps(patch) + '\n```'
 
     async def respond(_identity, _token, messages, tools, _timeout, _cancelled):
         assert set(tools) == {'ReadEditorDocument'}
         assert '"baseRevision": "rev-a"' in messages[0]['content']
         if messages[-1]['role'] == 'user':
-            return {'tool_calls': [tool_call('read', 'ReadEditorDocument', find='class-a')]}, 'tool_calls', {}
+            return {'tool_calls': [tool_call('read', 'ReadEditorDocument', find='scheduler')]}, 'tool_calls', {}
         assert json.loads(messages[-1]['content'])['text'] == document['text']
         return {'content': final}, 'stop', {}
 

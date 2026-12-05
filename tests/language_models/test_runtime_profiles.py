@@ -145,6 +145,23 @@ def test_select_runtime_rejects_browser_work_without_a_model(tmp_path, monkeypat
     assert 'browser_exec' in str(error.value)
 
 
+def test_editor_rename_does_not_require_host_write(tmp_path):
+    from subjective_devagents_fastapi.collaboration import select_runtime
+
+    identity = Identity('architect', 'codex', workspace=str(tmp_path), sandbox='workspace-write')
+    architect = {'mode': 'read', 'role_file': 'agents/roles/architect_agent.md'}
+    request = 'Change the interface name of Scheduler by MyScheduler'
+    with pytest.raises(ModelError, match='no write access'):
+        select_runtime(architect, identity, request, capabilities=['fs_write'])
+
+    selected, requirements = select_runtime(architect, identity, request, capabilities=['fs_write'], editor=True)
+    assert selected.sandbox == 'read-only'
+    assert not requirements.runtime_capabilities()
+    assert not any((selected.fs_read, selected.fs_write, selected.git_read, selected.git_write,
+                    selected.shell_exec, selected.test_exec, selected.build_exec, selected.browser_exec,
+                    selected.network_access))
+
+
 def test_least_privileged_profile_wins(toolchains):
     profiles = rp.available_profiles('id', 'read-only', verify_allowed=True)
     assert rp.select_profile(rp.Requirements(), profiles).runtime_id == 'id:read'

@@ -168,7 +168,8 @@ def _execute_approved(service, job):
         selected, requirements = select_runtime(
             profile, identity, assignment, stage=execution.get('authorized_stage'),
             capabilities=execution.get('required_runtime_capabilities'),
-            grants=execution.get('authorized_runtime_capabilities'), direct=direct or solo)
+            grants=execution.get('authorized_runtime_capabilities'), direct=direct or solo,
+            editor=bool(editor_request_id))
         if selected.sandbox != identity.sandbox:
             identifier = 'readonly-' + hashlib.sha256(identity.id.encode()).hexdigest()
             identity = replace(identity, id=identifier, sandbox='read-only')
@@ -278,9 +279,14 @@ def widen(requirements, wanted, profiles, grants):
     return requirements
 
 
-def select_runtime(profile, identity, assignment, *, stage=None, capabilities=None, grants=None, direct=False):
+def select_runtime(profile, identity, assignment, *, stage=None, capabilities=None, grants=None, direct=False,
+                   editor=False):
     """Match stage requirements against authorized host profiles before any model call."""
-    from .runtime_profiles import available_profiles, requirements_for, select_profile
+    from .runtime_profiles import Requirements, RuntimeProfile, available_profiles, requirements_for, select_profile
+    if editor:
+        # Editor turns only read an authorized snapshot and return a proposal. The editor owns the save.
+        return RuntimeProfile(identity.id + ':editor', 'read-only', (), fs_read=False, git_read=False,
+                              shell_exec=False, network_access=False), Requirements(capabilities=frozenset())
     sandbox = 'workspace-write' if profile.get('mode') == 'write' and identity.sandbox == 'workspace-write' else 'read-only'
     requirements = requirements_for(assignment, None if identity.ssh_host else identity.workspace,
                                     stage=stage, capabilities=capabilities)
