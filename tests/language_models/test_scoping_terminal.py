@@ -241,6 +241,8 @@ def test_editor_turn_reads_bound_document_and_returns_patch_without_shell(reques
     async def respond(_identity, _token, messages, tools, _timeout, _cancelled):
         assert set(tools) == {'ReadEditorDocument'}
         assert '"baseRevision": "rev-a"' in messages[0]['content']
+        assert '{"kind":"updateElement","id":"actual-xmi-id","changes":{"name":"NewName"}}' in messages[0]['content']
+        assert 'Omit any operation wrapper' in messages[0]['content']
         if messages[-1]['role'] == 'user':
             return {'tool_calls': [tool_call('read', 'ReadEditorDocument', find='scheduler')]}, 'tool_calls', {}
         assert json.loads(messages[-1]['content'])['text'] == document['text']

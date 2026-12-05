@@ -54,14 +54,19 @@ def load_editor_document(request_id, company_id, owner, agent_id, channel_id):
 
 def editor_instructions(document):
     context = {key: document.get(key) for key in ('requestId', 'documentId', 'baseRevision', 'format', 'diagramId')}
+    uml_format = (
+        'For uml.operations.v1, patch is an array of objects. Put kind and its fields at the same level. '
+        'For a rename, use {"kind":"updateElement","id":"actual-xmi-id","changes":{"name":"NewName"}}, '
+        'replacing actual-xmi-id with the exact xmi:id from the snapshot. Omit any operation wrapper. '
+        if context['format'] == 'uml.operations.v1' else ''
+    )
     return (
         'Authenticated editor request (runtime-verified)\n' + json.dumps(context, ensure_ascii=False) + '\n'
         'Use ReadEditorDocument to inspect the bound snapshot before proposing edits. '
         'For an edit, respond with a brief summary followed by exactly one fenced write_at_editor block '
         'containing JSON with version 1, requestId, documentId, baseRevision, format and patch. '
         'Copy the binding fields exactly. Patch must match the requested format and use stable identifiers. '
-        'In uml.operations.v1, patch is an array of typed UML operations with kind and operation fields '
-        '(for example updateElement with id and changes). The editor validates and applies the proposal. '
+        f'{uml_format}The editor validates and applies the proposal. '
         'For a question or when no edit is needed, answer normally without a patch.'
     )
 
