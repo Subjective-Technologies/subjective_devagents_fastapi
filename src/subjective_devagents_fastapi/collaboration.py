@@ -147,7 +147,8 @@ def _execute_approved(service, job):
             raise ModelError('SCHEDULER_AGENT_UNAVAILABLE', 'Configured provider or model is unavailable')
         if identity.strategy != 'api_agent' or identity.ssh_host:
             raise ModelError('coordinated_runtime_required', 'Collaboration requires a local runtime with per-tool fencing')
-        if not job.get('workspace') and task_workspace.enabled():
+        editor_request_id = execution.get('editor_request_id')
+        if not editor_request_id and not job.get('workspace') and task_workspace.enabled():
             # A new task gets its own folder; start() records it and later dispatches are pinned there.
             workspace = str(task_workspace.create(base_workspace, task_workspace.slug(
                 binding, str(execution.get('prompt') or ''))))
@@ -179,6 +180,9 @@ def _execute_approved(service, job):
         channel = ChannelSession(binding, binding['agent_id'], '')
         channel.delegation = {k: claims[k] for k in ('channel_id', 'dispatch_id', 'instance_id', 'workflow_id', 'agent_id', 'owner_id')}
         channel.successor_available = True
+        if editor_request_id:
+            channel.editor_request = (editor_request_id, profile['company_id'], claims['owner_id'],
+                                      binding['agent_id'], binding['channel_id'])
         channel.verification = selected.sandbox == 'read-only' and (selected.test_exec or selected.build_exec)
         channel.scheduler = scheduler
         if scheduler:

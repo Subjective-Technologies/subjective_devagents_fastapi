@@ -218,3 +218,34 @@ def test_terminal_session_executes_nothing_but_still_reports_finish():
     item.finish('blocked', 'coder_scoping_limit', result={'text': 'BLOCKED'})
     assert journal.ops == ['touch', 'finish']
     assert item.completion_payload('blocked', 'coder_scoping_limit')['data']['usage_receipts'][0]['id'] == 'u1'
+
+
+def test_editor_turn_reads_bound_document_and_returns_patch_without_shell(request_data, monkeypatch):
+    from subjective_devagents_fastapi import editor_context
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    control = Control()
+    control.agent_role = 'architect_agent'
+    control.editor_request = ('editor-request', 'company_test', 'person', 'ai_architect', 'conv_test')
+    document = {'requestId': 'editor-request', 'documentId': 'uml_test', 'baseRevision': 'rev-a',
+                'format': 'uml.operations.v1', 'text': '<Class xmi:id="class-a" name="Order"/>'}
+
+    def load(*args):
+        assert args == control.editor_request
+        return document
+
+    monkeypatch.setattr(editor_context, 'load_editor_document', load)
+    final = 'Proposed rename.\n```write_at_editor\n{"requestId":"editor-request"}\n```'
+
+    async def respond(_identity, _token, messages, tools, _timeout, _cancelled):
+        assert set(tools) == {'ReadEditorDocument'}
+        assert '"baseRevision": "rev-a"' in messages[0]['content']
+        if messages[-1]['role'] == 'user':
+            return {'tool_calls': [tool_call('read', 'ReadEditorDocument', find='class-a')]}, 'tool_calls', {}
+        assert json.loads(messages[-1]['content'])['text'] == document['text']
+        return {'content': final}, 'stop', {}
+
+    agent = ApiAgent()
+    monkeypatch.setattr(agent, '_call', respond)
+    result = agent.run(replace(request_data, coordination=control), lambda *_: None, lambda: False)
+    assert result.status == 'completed'
+    assert result.text == final

@@ -1216,6 +1216,15 @@ class ApiAgent(ModelStrategy):
                     tools.pop('Bash', None)
             original_cancelled = cancelled
             cancelled = lambda: original_cancelled() or coordination.revoked()
+        editor_request = getattr(coordination, 'editor_request', None)
+        if editor_request:
+            from ..editor_context import READ_EDITOR_DOCUMENT, editor_instructions, load_editor_document
+            try:
+                coordination.editor_document = load_editor_document(*editor_request)
+            except ModelError as error:
+                return ModelResult('failed', str(error), error_code=error.code)
+            tools = {'ReadEditorDocument': READ_EDITOR_DOCUMENT}
+            scoping = False
         emit("runtime", {
             "identity_id": identity.id,
             "strategy": identity.strategy,
@@ -1226,6 +1235,8 @@ class ApiAgent(ModelStrategy):
         messages = [{"role": "system", "content": agent_system_prompt(identity, direct=direct, tools=tools)}]
         if coordination:
             messages[0]["content"] += "\n" + (coordination.direct_context() if direct else coordination.context())
+        if editor_request:
+            messages[0]["content"] += "\n\n" + editor_instructions(coordination.editor_document)
         if scoping:
             messages[0]["content"] += (
                 "\nCoder rule: a company reading list is not the assignment. "
@@ -1564,6 +1575,12 @@ class ApiAgent(ModelStrategy):
             return "Error: tool arguments were not valid JSON."
         if name not in tools:
             return f"Error: tool {name!r} is not permitted in this session."
+        if name == 'ReadEditorDocument':
+            from ..editor_context import read_editor_document
+            emit('tool_call', {'tool_call_id': call_id, 'name': name, 'detail': 'Read the bound editor snapshot'})
+            result = read_editor_document(coordination.editor_document, arguments)
+            emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': not result.startswith('Error:')})
+            return result
         if not fenced and not identity.ssh_host and name != "AskUser":
             # Task folder (TAGGY-3532): a nested repository appears the first time a tool
             # names a path in it (or a lease names it), before the guard looks for its Git top level.
