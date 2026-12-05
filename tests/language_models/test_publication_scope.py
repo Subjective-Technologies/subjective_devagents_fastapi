@@ -5,10 +5,11 @@ import subprocess
 import pytest
 
 from subjective_devagents_fastapi.channel_coordination import ChannelSession
-from subjective_devagents_fastapi.language_models import Identity
+from subjective_devagents_fastapi.language_models import ApiAgent, Identity, ModelRequest
 from subjective_devagents_fastapi.language_models.contracts import ModelError
 from subjective_devagents_fastapi import publication_scope as scope
 from test_channel_coordination import Journal
+from test_api_agent import ScriptedProxy, completion, tool_call
 
 
 class OwnershipJournal(Journal):
@@ -86,6 +87,38 @@ def test_unrelated_ancestry_stops_the_push(repo):
     recorded = next(c for c in journal.calls if c['op'] == 'publication_scope')
     assert recorded['publication']['commits'] == [task_commit, unrelated]
     assert run(repo, 'git', 'ls-remote', 'origin', 'main').split()[0] != unrelated   # nothing was pushed
+
+
+def test_authorized_chat_push_gets_its_repository_lease_and_verifies_remote(repo):
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    sha = commit_as_task(session, repo, 'Deliver this task')
+    session.delegation = {'owner_id': 'person'}
+    session.lease_id = None
+    session.guard('Bash', {'command': 'git push origin HEAD:main'})
+    assert any(call['op'] == 'acquire' and call['repository'] == str(repo) and call.get('automatic')
+               for call in journal.calls)
+    run(repo, 'sh', '-c', session.publication_command)
+    session.after_bash('git push origin HEAD:main')
+    assert session.publication_results == [('origin/main', sha)]
+    assert run(repo, 'git', 'ls-remote', 'origin', 'refs/heads/main').split()[0] == sha
+
+
+def test_a_commit_hash_cannot_finish_a_turn_with_a_rejected_push(repo, monkeypatch):
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    session.lease_id = None
+    monkeypatch.setenv('K', 'test-key')
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call('push', 'Bash', command='git push origin HEAD:main')]),
+        completion(content='Commit 1234567'),
+    ]) as proxy:
+        request = ModelRequest('turn', replace(session.identity, api_base_url=proxy.url), 'Push the commit.',
+                               timeout=5, coordination=session)
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == 'blocked'
+    assert result.error_code == 'WRITE_LEASE_REQUIRED'
+    assert 'push unverified' in result.text
 
 
 def test_clean_cherry_picked_branch_publishes(repo):

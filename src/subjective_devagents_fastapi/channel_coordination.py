@@ -50,7 +50,7 @@ _WRITE_COMMANDS = {
 }
 _GIT_READ = {'status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'remote', 'ls-files', 'describe', 'blame', 'shortlog',
              'cat-file', 'ls-tree', 'rev-list', 'grep', 'for-each-ref', 'show-ref', 'merge-base', 'name-rev',
-             'symbolic-ref', 'diff-tree', 'count-objects', 'whatchanged', 'version'}
+             'symbolic-ref', 'diff-tree', 'count-objects', 'whatchanged', 'version', 'ls-remote'}
 _GIT_WRITE = {'checkout', 'switch', 'commit', 'push', 'reset', 'clean', 'rebase', 'merge', 'cherry-pick', 'am', 'apply', 'stash', 'add', 'rm', 'mv', 'restore'}
 _STATUS_LINE = re.compile(
     r"^\s*(?:what(?:'s| is) the status(?: of this)?|status|continue|retry|try again|"
@@ -504,6 +504,7 @@ class ChannelSession:
         self.publication_command = None
         self.publication_target = None
         self.publication_results = []
+        self.publication_problem = None
         self._commit_observations = {}
         self._pending_commits = []
         self.scheduler_assignment = None
@@ -1052,12 +1053,15 @@ class ChannelSession:
             # an unparseable command, and a resolved directory outside the workspace (or a
             # lease held here) is refused rather than silently read.
             command = str(arguments.get('command', ''))
-            where = Path(bash_workdir(command, self.identity.workspace))
-            roots = [Path(self.identity.workspace).resolve()]
+            from . import publication_scope as scope
+            folders = [Path(bash_workdir(command, self.identity.workspace))]
+            folders.extend(folder.resolve() for folder, _ in scope.git_segments(command, self.identity.workspace))
+            roots = lease_roots(self.identity)
             roots += [Path(scope) for scopes in self.held.values() for scope in scopes]
-            if not _inside(where, roots):
+            outside = next((folder for folder in folders if not _inside(folder, roots)), None)
+            if outside is not None:
                 raise ModelError('LEASE_SCOPE_MISMATCH',
-                                 'Read-only shell runs in the workspace or a lease held here, not ' + str(where))
+                                 'Read-only shell must use a configured checkout or a held lease: ' + str(outside))
             return
         if self.privilege and self.privilege['privilege_level'] != 'scoped':
             self.call('privilege', **self.privilege)
@@ -1073,16 +1077,27 @@ class ChannelSession:
             target = git_targets[0] if git_targets else bash_workdir(command, self.identity.workspace)
         else:
             target = str((Path(self.identity.workspace) / arguments.get('file_path', '')).resolve())
+        auto_publish = False
+        if name == 'Bash' and not self.direct_execution and self.delegation and scope.PUSH.search(command):
+            # The journal still authorizes the lease and exact commit range. Only an isolated,
+            # literal push can ask for a repository lease automatically in older chat modes.
+            folder, _, _, _ = scope.legacy_push(command, self.identity.workspace)
+            if _inside(folder.resolve(), lease_roots(self.identity)):
+                top = (runner or scope.git)(folder, 'rev-parse', '--show-toplevel')
+                if top and _inside(Path(top).resolve(), lease_roots(self.identity)):
+                    target = str(Path(top).resolve())
+                    auto_publish = True
         try:
             checked = self._covering_check(target)
         except ModelError as error:
             # Direct tasks can acquire another scope in their private checkout. The
             # journal checks every scope and the mutation fence remains held.
             folder = self._task_folder() if self.direct_execution else None
-            if error.code != 'LEASE_SCOPE_MISMATCH' or not folder or not Path(target).is_relative_to(folder):
+            if error.code != 'LEASE_SCOPE_MISMATCH' or not (
+                    auto_publish or folder and Path(target).is_relative_to(folder)):
                 raise
             checked = None
-        if checked is None and self.auto_acquire:
+        if checked is None and (self.auto_acquire or auto_publish):
             self._acquire_for(name, target)
             checked = self._covering_check(target)
         if checked is None:
@@ -1269,6 +1284,11 @@ class ChannelSession:
                 raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Cannot verify a fast-forward update to the named remote branch')
             if not pending['commits']:
                 # A retry after success is a no-op, including after a runtime restart.
+                if scope.remote_head(folder, remote, dst, query) != pending['candidate']:
+                    raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'The remote branch tip could not be confirmed')
+                observation = (f'{remote}/{dst}', pending['candidate'])
+                if observation not in self.publication_results:
+                    self.publication_results.append(observation)
                 self.publication_command = 'true'
                 return
             publication = {'repository': repository, 'destination': destination, 'target': f'{remote}/{dst}',

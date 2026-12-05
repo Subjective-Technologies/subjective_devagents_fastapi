@@ -1237,6 +1237,18 @@ class ApiAgent(ModelStrategy):
             messages[0]["content"] += "\n" + (coordination.direct_context() if direct else coordination.context())
         if editor_request:
             messages[0]["content"] += "\n\n" + editor_instructions(coordination.editor_document)
+        elif coordination and not direct and identity.sandbox == "workspace-write":
+            from ..channel_coordination import lease_roots
+            from ..task_workspace import task_root
+            if not task_root(identity.workspace):
+                roots = ", ".join(str(root) for root in lease_roots(identity))
+                messages[0]["content"] += (
+                    f"\nGit delivery: inspect the real repository under these configured roots: {roots}. "
+                    "Use its literal path for Git and leases. When the assignment asks for push or deployment, "
+                    "continue through the requested steps, or report the blocker and which steps remain. "
+                    "Push one named branch in a separate command. Verify the remote branch tip and, when "
+                    "requested, that the matching revision is deployed."
+                )
         if scoping:
             messages[0]["content"] += (
                 "\nCoder rule: a company reading list is not the assignment. "
@@ -1450,6 +1462,11 @@ class ApiAgent(ModelStrategy):
                     budget = min(60.0, max(5.0, deadline - time.monotonic()))
                     for diff in bash_file_diffs(snapshot, identity, transport, cancelled, budget, edited):
                         emit("file_diff", diff)
+                publication_problem = getattr(coordination, "publication_problem", None)
+                if publication_problem:
+                    code, reason = publication_problem
+                    return ModelResult("blocked", f"{text}\n\nBLOCKED: push unverified ({code}). {reason}",
+                                       error_code=code)
                 return ModelResult("completed", text)
             repeat_stop = False
             refused_calls = 0
@@ -1596,6 +1613,10 @@ class ApiAgent(ModelStrategy):
                 except ModelError as error:
                     return f"Error: {error.code}: {error}"
         from ..channel_coordination import shell_effect
+        from ..channel_coordination import ChannelSession
+        from ..publication_scope import PUSH
+        publishing = name == "Bash" and isinstance(coordination, ChannelSession) and bool(
+            PUSH.search(str(arguments.get("command", ""))))
         if coordination and identity.sandbox == 'workspace-write' and not fenced and (name in {"Write", "Edit"} or
                 (name == "Bash" and shell_effect(str(arguments.get("command", ""))) != "READ_ONLY")):
             from ..workspace_fence import mutation_fence
@@ -1603,9 +1624,11 @@ class ApiAgent(ModelStrategy):
                 with mutation_fence(coordination):
                     return ApiAgent._dispatch(call, tools, identity, transport, cancelled, timeout, emit, edited, coordination, True)
             except ModelError as error:
+                if publishing:
+                    coordination.publication_problem = (error.code, str(error))
                 return coordination_refusal(error, name, arguments, emit)
         git_runner = None
-        from ..channel_coordination import ChannelSession
+        proven_before = (len(coordination.publication_results) + len(coordination.direct_pushes)) if publishing else 0
         if name == 'Bash' and isinstance(coordination, ChannelSession) and not identity.ssh_host:
             git_deadline = time.monotonic() + timeout
 
@@ -1650,6 +1673,8 @@ class ApiAgent(ModelStrategy):
                 else:
                     coordination.guard(name, arguments)
             except ModelError as error:
+                if publishing:
+                    coordination.publication_problem = (error.code, str(error))
                 if error.code == 'LEASE_CONFLICT' and name in {'Write', 'Edit', 'Bash'}:
                     # A healthy writer of another task owns the target. Retrying cannot help and
                     # searching around it is not "scoping": stop with an explicit blocker.
@@ -1717,6 +1742,8 @@ class ApiAgent(ModelStrategy):
                     else:
                         coordination.after_bash(command)
                 except ModelError as error:
+                    if publishing:
+                        coordination.publication_problem = (error.code, str(error))
                     refusal = coordination_refusal(error, name, arguments, emit)
                     if error.code == 'coordination_unavailable':
                         return ModelResult('failed', refusal, error_code=error.code)
@@ -1729,6 +1756,12 @@ class ApiAgent(ModelStrategy):
                         result += f"\nPublication verified at {target} ({sha}). Deployment status requires separate evidence."
                     elif ok:
                         result += "\nPush reported success. Remote branch confirmation was unavailable."
+        if publishing:
+            verified = len(coordination.publication_results) + len(coordination.direct_pushes)
+            confirmed_noop = ok and getattr(coordination, 'publication_command', None) == 'true'
+            coordination.publication_problem = None if verified > proven_before or confirmed_noop else (
+                ("PUSH_UNVERIFIED", "The requested commit was not confirmed on the remote branch.") if ok
+                else ("PUSH_FAILED", "The Git push command failed."))
         emit("tool_result", {
             "tool_call_id": call_id,
             "name": name,

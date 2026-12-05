@@ -229,6 +229,19 @@ def test_read_only_bash_runs_without_a_write_lease(guarded, command):
     assert calls == [], 'a read-only command must not even ask the journal for a lease'
 
 
+def test_inspection_can_use_the_configured_company_checkout(guarded, tmp_path, monkeypatch):
+    bound, calls, _ = guarded
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_COMPANY_NAME', 'Fixture Company')
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_ARCHITECTURE_ROOT', str(tmp_path))
+    company_repo = tmp_path / 'fixture_company' / 'fixture_company' / 'subjective'
+    company_repo.mkdir(parents=True)
+    bound.guard('Bash', {'command': f'cd "{company_repo}" && git status'})
+    bound.guard('Bash', {'command': f'cd "{company_repo}" && git ls-remote origin main'})
+    assert calls == []
+    with pytest.raises(ModelError, match='configured checkout'):
+        bound.guard('Bash', {'command': f'cd "{tmp_path}" && git status'})
+
+
 @pytest.mark.parametrize('command', [
     'cd $HOME && git status',
     'cd "$(dirname /tmp/x)" && git log',
