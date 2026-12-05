@@ -49,6 +49,34 @@ def fetch_assignment(hint):
     return job
 
 
+async def poll_pending_dispatches(service):
+    """Recover undelivered wakes through the installed runtime's authenticated callback."""
+    import asyncio
+    import httpx
+    import logging
+
+    log = logging.getLogger(__name__)
+    base = os.environ['COORDINATION_CALLBACK_URL'].rstrip('/')
+    headers = {'X-Workflow-Service-Token': os.environ['SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN']}
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
+        while True:
+            delay = 5
+            try:
+                response = await client.post(base + '/internal/collaboration/pending', headers=headers)
+                response.raise_for_status()
+                for binding in response.json()['data']['dispatches']:
+                    try:
+                        await asyncio.to_thread(execute, service, {'binding': binding})
+                    except ModelError as error:
+                        if error.code in {'runtime_capacity', 'runtime_busy'}:
+                            break
+                        log.info('Dispatch pickup declined: %s', error.code)
+            except (httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+                log.warning('Dispatch pickup unavailable: %s', type(error).__name__)
+                delay = 30
+            await asyncio.sleep(delay)
+
+
 def execute(service, payload, _unused=None):
     # Bound unauthenticated wakeups; only the authoritative approved job supplies executable data.
     validate_hint(payload)

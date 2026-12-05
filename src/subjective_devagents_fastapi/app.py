@@ -333,12 +333,19 @@ async def lifespan(application: FastAPI):
                 default_log('error', 'Collaboration result replay failed', {})
             await asyncio.sleep(1)
     completion_task = asyncio.create_task(completion_loop())
+    pickup_task = None
+    if os.environ.get('COORDINATION_DISPATCH_PICKUP') == '1':
+        from .collaboration import poll_pending_dispatches
+        pickup_task = asyncio.create_task(poll_pending_dispatches(core.llm_service))
     refresh_task = asyncio.create_task(refresh_loop())
     try:
         yield
     finally:
         completion_task.cancel()
         refresh_task.cancel()
+        if pickup_task is not None:
+            pickup_task.cancel()
+            await asyncio.gather(pickup_task, return_exceptions=True)
         default_log("info", "Shutting down")
         await asyncio.to_thread(core.shutdown)
         application.state.language_model = None
