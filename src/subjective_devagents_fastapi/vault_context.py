@@ -1,9 +1,10 @@
 """Use company vault credentials inside trusted tools for approved dispatches."""
 
+import ctypes
 import json
 import os
-import pwd
 import re
+import sys
 from urllib.parse import quote
 
 import httpx
@@ -14,6 +15,9 @@ from .language_models.contracts import ModelError
 _SECRET = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,126}')
 _GITHUB_REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}')
 _GITHUB_TOKEN = re.compile(r'(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{12,500}')
+_RUNTIME_TOKEN = ''
+_TOKEN_VARIABLE = 'SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN'
+_PR_SET_DUMPABLE = 4
 
 VAULT_TOOLS = {
     'ListCompanyCredentials': {
@@ -42,16 +46,19 @@ VAULT_TOOLS = {
 }
 
 
-def _isolated_tool_user(coordination):
-    # The runtime credential is in the service's environment. A shell running
-    # under the service UID could inspect the service process directly.
-    user = getattr(getattr(coordination, 'identity', None), 'os_user', None)
-    if not user:
-        return False
+def seal_runtime_token():
+    """Keep the installed company token out of subprocess environments and /proc."""
+    global _RUNTIME_TOKEN
+    token = os.environ.pop(_TOKEN_VARIABLE, '')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', token) or sys.platform != 'linux':
+        return
     try:
-        return pwd.getpwnam(user).pw_uid not in {0, os.geteuid()}
-    except KeyError:
-        return False
+        # Bash tools may have the service UID. Non-dumpable stops them reading
+        # the exec-time environment via /proc even after os.environ.pop().
+        if ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0:
+            _RUNTIME_TOKEN = token
+    except (AttributeError, OSError):
+        return
 
 
 def available(coordination):
@@ -59,8 +66,7 @@ def available(coordination):
         getattr(coordination, 'delegation', None)
         and not getattr(coordination, 'editor_request', None)
         and os.environ.get('COORDINATION_COMPANY_ID')
-        and re.fullmatch(r'[A-Za-z0-9_-]{32,256}', os.environ.get('SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN', ''))
-        and _isolated_tool_user(coordination)
+        and _RUNTIME_TOKEN
     )
 
 
@@ -80,7 +86,7 @@ def _request(coordination, name=None):
     try:
         with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
             response = client.post(url, json=body, headers={
-                'X-Key-Vault-Runtime-Token': os.environ['SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN'],
+                'X-Key-Vault-Runtime-Token': _RUNTIME_TOKEN,
                 'User-Agent': 'Mozilla/5.0 (Subjective vault runtime)',
             })
             if response.status_code in (401, 403):

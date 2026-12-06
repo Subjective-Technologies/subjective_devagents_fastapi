@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,13 +19,12 @@ VALUE = 'github_pat_fixture_only'
 @pytest.fixture
 def session(monkeypatch):
     monkeypatch.setenv('COORDINATION_COMPANY_ID', 'company-test')
-    monkeypatch.setenv('SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN', TOKEN)
+    monkeypatch.setattr(vault_context, '_RUNTIME_TOKEN', TOKEN)
     monkeypatch.setattr(vault_context, 'workflow_api', lambda: 'https://dashboard.test/api/worktwins')
-    monkeypatch.setattr(vault_context.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=123456))
     return SimpleNamespace(
         delegation={'owner_id': 'dispatch-owner'}, start_acknowledged=True,
         closed=False, blocked=False, terminal=None, runtime_profile={'network_access': True},
-        identity=SimpleNamespace(os_user='agent-shell'), call=Mock(),
+        call=Mock(),
     )
 
 
@@ -74,9 +76,31 @@ def test_vault_refuses_unapproved_runtime_and_invalid_target(monkeypatch, sessio
     assert not session.call.called
 
 
-def test_vault_refuses_a_shell_running_under_the_service_account(monkeypatch, session):
-    monkeypatch.setattr(vault_context.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=vault_context.os.geteuid()))
-    assert not vault_context.available(session)
+@pytest.mark.skipif(sys.platform != 'linux' or os.geteuid() == 0, reason='tests same-UID Linux agent shells')
+def test_vault_token_is_unavailable_to_a_same_uid_shell():
+    result = subprocess.run(
+        [sys.executable, '-c', """
+import os, subprocess, sys
+from subjective_devagents_fastapi.vault_context import seal_runtime_token
+seal_runtime_token()
+from subjective_devagents_fastapi.vault_context import _RUNTIME_TOKEN
+assert _RUNTIME_TOKEN
+probe = subprocess.run([sys.executable, '-c', '''
+import os, sys
+assert 'SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN' not in os.environ
+try:
+    with open('/proc/' + sys.argv[1] + '/environ', 'rb'):
+        pass
+except PermissionError:
+    sys.exit(0)
+sys.exit(1)
+''', str(os.getpid())])
+sys.exit(probe.returncode)
+"""],
+        env={**os.environ, 'SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN': TOKEN},
+        check=False, timeout=10,
+    )
+    assert result.returncode == 0
 
 
 def test_vault_denial_does_not_surface_upstream_details(monkeypatch, session):

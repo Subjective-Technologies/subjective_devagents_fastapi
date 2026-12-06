@@ -255,6 +255,8 @@ state = AppState()
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    from .vault_context import seal_runtime_token
+    seal_runtime_token()
     application.state.language_model = None
     loop = asyncio.get_running_loop()
     state.hub = EventHub(loop)
