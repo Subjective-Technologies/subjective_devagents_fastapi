@@ -1225,6 +1225,10 @@ class ApiAgent(ModelStrategy):
                 return ModelResult('failed', str(error), error_code=error.code)
             tools = {'ReadEditorDocument': READ_EDITOR_DOCUMENT}
             scoping = False
+        elif coordination:
+            from .. import vault_context
+            if vault_context.available(coordination):
+                tools.update(vault_context.VAULT_TOOLS)
         emit("runtime", {
             "identity_id": identity.id,
             "strategy": identity.strategy,
@@ -1597,6 +1601,16 @@ class ApiAgent(ModelStrategy):
             emit('tool_call', {'tool_call_id': call_id, 'name': name, 'detail': 'Read the bound editor snapshot'})
             result = read_editor_document(coordination.editor_document, arguments)
             emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': not result.startswith('Error:')})
+            return result
+        if name in ('ListCompanyCredentials', 'CheckGitHubRepositoryAccess'):
+            from ..vault_context import run_tool
+            emit('tool_call', {'tool_call_id': call_id, 'name': name, 'detail': 'Company Key Vault'})
+            try:
+                result = run_tool(name, arguments, coordination)
+            except ModelError as error:
+                emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': False})
+                return f'Error: {error.code}: {error}'
+            emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': True})
             return result
         if not fenced and not identity.ssh_host and name != "AskUser":
             # Task folder (TAGGY-3532): a nested repository appears the first time a tool
