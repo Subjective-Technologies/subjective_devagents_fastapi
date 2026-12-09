@@ -130,6 +130,7 @@ VERSION_PROBES = [
     "/api/ssh/connections",
     "/api/datasources",
     "/api/agents",
+    "/api/ai-agents/status",
     "/api/d1/sync",
     "/api/exec/status",
     "/api/system/users",

@@ -865,6 +865,17 @@ async def api_llm_cancel_message(body: dict = Body(default={})) -> dict:
     return result
 
 
+@app.get("/api/ai-agents/status")
+async def api_ai_agents_status() -> JSONResponse:
+    """worktwins-ai-agents on this server: installed, running, AI users, pending and submitted footprints.
+
+    Signed like every /api/ call, so the call also hands this member's session to the service.
+    """
+    from . import ai_session_handoff
+
+    return JSONResponse({"ok": True, **ai_session_handoff.service_status()}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/llm/providers")
 async def api_llm_providers(refresh: bool = False) -> dict:
     """Stable provider discovery, backed by standalone drivers."""

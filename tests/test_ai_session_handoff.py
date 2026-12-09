@@ -103,3 +103,43 @@ def test_a_write_failure_never_breaks_authentication(folder, issue, monkeypatch)
     monkeypatch.setattr(ai_session_handoff.tempfile, 'mkstemp', broken)
     assert auth.verify_firebase_identity(USER, COMPANY, issue())['sub'] == USER
     assert not (folder / 'session.json').exists()
+
+
+def test_service_status_reports_installed_running_and_counts(folder):
+    assert ai_session_handoff.service_status() == {"installed": True, "running": False, "detail": "no status yet"}
+    (folder.parent / 'status.json').write_text(json.dumps({
+        'service': 'worktwins-ai-agents', 'heartbeat_epoch': time.time() - 30, 'company_id': 'company_acme1',
+        'ai_users': 61, 'pending': 0, 'submitted': 5, 'live_session': {'live': True, 'expires_at': 'x'},
+        'id_token': 'never-copied'}))
+    status = ai_session_handoff.service_status()
+    assert status['installed'] is True and status['running'] is True and 25 <= status['heartbeat_age_seconds'] <= 40
+    assert status['status']['submitted'] == 5 and 'id_token' not in status['status']
+    (folder.parent / 'status.json').write_text(json.dumps({'heartbeat_epoch': time.time() - 600}))
+    assert ai_session_handoff.service_status()['running'] is False
+
+
+def test_service_status_when_not_installed(tmp_path, monkeypatch):
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR', str(tmp_path / 'missing' / 'session'))
+    assert ai_session_handoff.service_status()['installed'] is False
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR', 'off')
+    assert ai_session_handoff.service_status()['installed'] is False
+
+
+def test_status_endpoint_needs_the_signed_identity(folder, issue, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from subjective_devagents_fastapi import app as app_module
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_AUTH_MODE', 'owner')
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_API_TOKEN', 'legacy-secret-must-not-bypass')
+    monkeypatch.setenv('SUBJECTIVE_CHAT_HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_CLIENT_ROOT', str(tmp_path / 'client'))
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_D1_SYNC', '0')
+    monkeypatch.setenv('SUBJECTIVE_CHAT_HISTORY_REFRESH_MS', '0')
+    monkeypatch.delenv('SUBJECTIVE_CHAT_IRC', raising=False)
+    (folder.parent / 'status.json').write_text(json.dumps({'heartbeat_epoch': time.time(), 'ai_users': 3}))
+    with TestClient(app_module.app) as client:
+        assert client.get('/api/ai-agents/status').status_code == 401
+        token = issue()
+        reply = client.get('/api/ai-agents/status',
+                           headers={'Authorization': 'Bearer ' + token, 'X-User-Id': USER, 'X-Company-Name': COMPANY})
+    assert reply.status_code == 200 and reply.json()['running'] is True and reply.json()['status']['ai_users'] == 3
+    assert read(folder)['id_token'] == token     # the signed call also handed the session over

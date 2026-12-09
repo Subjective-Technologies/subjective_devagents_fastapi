@@ -34,6 +34,7 @@ PROTECTED_PATHS = [
     "/api/ssh/connections",
     "/api/ssh/sessions",
     "/api/agents",
+    "/api/ai-agents/status",
     "/docs",
     "/redoc",
     "/openapi.json",

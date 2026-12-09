@@ -565,3 +565,30 @@ def open_events_socket(client):
         frame = socket.receive_json()
         assert frame["type"] == expected, f"expected {expected} first, got {frame['type']}"
     return socket
+
+
+# --- /api/ai-agents/status --------------------------------------------------------------
+
+
+def test_h_ai_agents_status_reports_the_snapshot_service(client, tmp_path, monkeypatch):
+    """The Infrastructure page's AI user snapshots row: installed, heartbeat, counts, no secrets."""
+    import json
+    import time
+
+    monkeypatch.setenv("SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR", "off")
+    body = envelope(client.get("/api/ai-agents/status"), ok=True)
+    assert body["installed"] is False and body["running"] is False
+
+    data = tmp_path / "worktwins_ai_agents"
+    (data / "session").mkdir(parents=True)
+    monkeypatch.setenv("SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR", str(data / "session"))
+    (data / "status.json").write_text(json.dumps({
+        "service": "worktwins-ai-agents", "heartbeat_epoch": time.time(), "ai_users": 3,
+        "submitted": 2, "pending": 1, "id_token": "must-not-leak",
+    }), encoding="utf-8")
+    response = client.get("/api/ai-agents/status")
+    assert response.headers["cache-control"] == "no-store"
+    body = envelope(response, ok=True)
+    assert body["installed"] is True and body["running"] is True
+    assert body["status"]["ai_users"] == 3 and body["status"]["submitted"] == 2
+    assert "must-not-leak" not in response.text

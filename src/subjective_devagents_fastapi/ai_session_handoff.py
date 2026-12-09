@@ -14,6 +14,10 @@ the folder exists (company_setup.sh creates it), and the file is replaced only
 when the new token lasts at least ten minutes longer than the one already there,
 so a busy server writes about once per token, not once per request.
 ``SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR`` moves the folder; ``off`` disables it.
+
+:func:`service_status` reads the service's own ``status.json`` (one folder up,
+rewritten every minute, no secrets) for ``GET /api/ai-agents/status``, which the
+dashboard's infrastructure test calls with the member's sign-in.
 """
 from __future__ import annotations
 
@@ -101,3 +105,31 @@ def _hand_off(user_id: str, company: str, token: str, claims: dict) -> bool:
             return False
         _last_expiry = expiry
         return True
+
+
+HEARTBEAT_SECONDS = 180
+_STATUS_KEYS = ("service", "version", "started_at", "heartbeat_at", "company_id", "live_session", "ai_users",
+                "ai_user_list", "processing", "pending", "submitted", "last_submission_at", "last_error")
+
+
+def service_status() -> dict:
+    """worktwins-ai-agents as the dashboard sees it: installed, running (fresh heartbeat), counts."""
+    folder = session_dir()
+    if folder is None:
+        return {"installed": False, "running": False, "detail": "session hand-off is off"}
+    data_dir = folder.parent
+    if not folder.is_dir():
+        return {"installed": False, "running": False, "detail": "worktwins-ai-agents is not installed"}
+    try:
+        data = json.loads((data_dir / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"installed": True, "running": False, "detail": "no status yet"}
+    if not isinstance(data, dict):
+        return {"installed": True, "running": False, "detail": "unreadable status"}
+    try:
+        age = max(0.0, time.time() - float(data.get("heartbeat_epoch") or 0))
+    except (TypeError, ValueError):
+        age = float("inf")
+    status = {key: data.get(key) for key in _STATUS_KEYS if key in data}
+    return {"installed": True, "running": age <= HEARTBEAT_SECONDS,
+            "heartbeat_age_seconds": None if age == float("inf") else int(age), "status": status}
