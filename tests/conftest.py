@@ -18,6 +18,12 @@ SEED_PATH = SERVICE_ROOT / "seeds" / "devagents_seed.sql"
 NOW = "2026-09-06T12:00:00Z"
 
 
+@pytest.fixture(autouse=True)
+def _no_ai_session_handoff(monkeypatch):
+    """Tests never write test tokens into a real server's worktwins-ai-agents session folder."""
+    monkeypatch.setenv("SUBJECTIVE_DEVAGENTS_AI_SESSION_DIR", "off")
+
+
 @pytest.fixture()
 def db() -> sqlite3.Connection:
     connection = sqlite3.connect(":memory:")

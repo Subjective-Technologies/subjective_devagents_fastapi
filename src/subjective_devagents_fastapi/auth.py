@@ -16,7 +16,7 @@ import hmac
 import os
 from pathlib import Path
 
-from . import firebase_auth
+from . import ai_session_handoff, firebase_auth
 
 PROTECTED_PREFIXES = ("/api/", "/docs", "/redoc", "/openapi.json")
 PUBLIC_PATHS = ("/healthz", "/api/auth/config")
@@ -145,6 +145,8 @@ def verify_firebase_identity(user_id: str, company: str, token: str) -> dict:
         raise AuthFailure(401, "invalid firebase token") from None
     if claims.get("sub") != user_id:
         raise AuthFailure(401, "invalid firebase token")
+    # worktwins-ai-agents submits the AI users' WorkFootPrints only while a member's session is alive.
+    ai_session_handoff.hand_off(user_id, company, token, claims)
     return claims
 
 
