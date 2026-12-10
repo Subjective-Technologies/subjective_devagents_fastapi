@@ -1,23 +1,20 @@
-"""Use company vault credentials inside trusted tools for approved dispatches."""
+"""Use the company's Key Vault (kept on this server) inside trusted tools for approved dispatches."""
 
-import ctypes
+import base64
 import json
 import os
 import re
-import sys
-from urllib.parse import quote
+import shlex
 
 import httpx
 
-from .agent_workflow import workflow_api
+from . import company_key_vault
 from .language_models.contracts import ModelError
 
 _SECRET = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,126}')
 _GITHUB_REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}')
 _GITHUB_TOKEN = re.compile(r'(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{12,500}')
-_RUNTIME_TOKEN = ''
-_TOKEN_VARIABLE = 'SUBJECTIVE_KEY_VAULT_RUNTIME_TOKEN'
-_PR_SET_DUMPABLE = 4
+_BRANCH = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,199}')
 
 VAULT_TOOLS = {
     'ListCompanyCredentials': {
@@ -43,83 +40,103 @@ VAULT_TOOLS = {
             },
         },
     },
+    'PushWithCompanyCredential': {
+        'type': 'function', 'function': {
+            'name': 'PushWithCompanyCredential',
+            'description': ('Push the current commit (HEAD) of a repository folder to a branch of its origin on '
+                            'GitHub, signed in with a named GitHub token from the company Key Vault. Use it when '
+                            'a plain git push has no credentials. The runtime runs '
+                            '`git -C <repository> push origin HEAD:<branch>` with the same checks as any push; '
+                            'the token never appears in the chat or in your shell.'),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'credential': {'type': 'string', 'maxLength': 127,
+                                   'description': 'Key Vault name, from ListCompanyCredentials (for example GITHUB_TOKEN)'},
+                    'repository': {'type': 'string', 'description': 'The repository folder (absolute, or relative to the workspace)'},
+                    'branch': {'type': 'string', 'description': 'Remote branch to update; default main'},
+                },
+                'required': ['credential', 'repository'],
+                'additionalProperties': False,
+            },
+        },
+    },
 }
-
-
-def seal_runtime_token():
-    """Keep the installed company token out of subprocess environments and /proc."""
-    global _RUNTIME_TOKEN
-    token = os.environ.pop(_TOKEN_VARIABLE, '')
-    if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', token) or sys.platform != 'linux':
-        return
-    try:
-        # Bash tools may have the service UID. Non-dumpable stops them reading
-        # the exec-time environment via /proc even after os.environ.pop().
-        if ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0:
-            _RUNTIME_TOKEN = token
-    except (AttributeError, OSError):
-        return
 
 
 def available(coordination):
     return bool(
         getattr(coordination, 'delegation', None)
         and not getattr(coordination, 'editor_request', None)
-        and os.environ.get('COORDINATION_COMPANY_ID')
-        and _RUNTIME_TOKEN
+        and company_key_vault.configured()
     )
 
 
-def _request(coordination, name=None):
+def _authorize(coordination):
+    """An approved, live dispatch whose owner is an owner or admin of this server's company."""
     if (not available(coordination) or not coordination.start_acknowledged
             or coordination.closed or coordination.blocked or coordination.terminal):
         raise ModelError('vault_access_denied', 'Key Vault access requires an active company assignment.')
-    base = workflow_api()
-    if not base.startswith('https://'):
-        raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.')
     # A failed or revoked dispatch cannot use its old approval to read credentials.
     coordination.call('touch')
-    company = quote(os.environ['COORDINATION_COMPANY_ID'], safe='')
-    url = f'{base}/companies/{company}/key-vault-runtime'
-    owner = coordination.delegation['owner_id']
-    body = {'owner': owner, **({'name': name} if name else {})}
-    try:
-        with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
-            response = client.post(url, json=body, headers={
-                'X-Key-Vault-Runtime-Token': _RUNTIME_TOKEN,
-                'User-Agent': 'Mozilla/5.0 (Subjective vault runtime)',
-            })
-            if response.status_code in (401, 403):
-                raise ModelError('vault_access_denied', 'Only an active company owner or admin can authorize vault access.')
-            if response.status_code == 404 and name:
-                raise ModelError('credential_unavailable', 'This credential is unavailable in the company Key Vault.')
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise ValueError('Invalid vault response')
-            return payload
-    except (httpx.HTTPError, ValueError):
-        raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.') from None
+    if not company_key_vault.may_use_vault(coordination.delegation['owner_id']):
+        raise ModelError('vault_access_denied', 'Only an active company owner or admin can authorize vault access.')
 
 
 def read_value(coordination, name):
     """Runtime-only read by key. Keep the value inside the consumer."""
     if not isinstance(name, str) or not _SECRET.fullmatch(name):
         raise ModelError('invalid_credential', 'Provide a valid credential name.')
-    value = _request(coordination, name).get('value')
-    if not isinstance(value, str) or not value:
-        raise ModelError('vault_unavailable', 'Company Key Vault returned an invalid response.')
+    _authorize(coordination)
+    try:
+        value = company_key_vault.runtime_value(name)
+    except company_key_vault.VaultError:
+        raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.') from None
+    if not value:
+        raise ModelError('credential_unavailable', 'This credential is unavailable in the company Key Vault.')
     return value
+
+
+def push_command(arguments, workspace):
+    """The literal push the runtime runs for PushWithCompanyCredential. Holds no secret."""
+    repository, branch = arguments.get('repository'), arguments.get('branch', 'main')
+    if (not set(arguments) <= {'credential', 'repository', 'branch'} or not isinstance(repository, str)
+            or not repository.strip() or not isinstance(branch, str) or not _BRANCH.fullmatch(branch)
+            or '..' in branch or not isinstance(arguments.get('credential'), str)):
+        raise ModelError('invalid_arguments', 'Provide a vault credential name, a repository folder and a branch.')
+    folder = os.path.normpath(os.path.join(workspace or '/', repository.strip()))
+    return f'git -C {shlex.quote(folder)} push origin HEAD:{branch}'
+
+
+def push_environment(coordination, credential):
+    """Git configuration that sends the token to github.com only, for one push. Never logged."""
+    if not (coordination.runtime_profile or {}).get('network_access', True):
+        raise ModelError('vault_access_denied', 'This assignment cannot connect to GitHub.')
+    token = read_value(coordination, credential)
+    if not _GITHUB_TOKEN.fullmatch(token):
+        raise ModelError('invalid_credential', 'This operation requires a GitHub access token.')
+    basic = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
+    return {
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_CONFIG_COUNT': '3',
+        # An SSH origin is reached over HTTPS, where the token works.
+        'GIT_CONFIG_KEY_0': 'url.https://github.com/.insteadOf', 'GIT_CONFIG_VALUE_0': 'git@github.com:',
+        'GIT_CONFIG_KEY_1': 'url.https://github.com/.insteadOf', 'GIT_CONFIG_VALUE_1': 'ssh://git@github.com/',
+        'GIT_CONFIG_KEY_2': 'http.https://github.com/.extraHeader',
+        'GIT_CONFIG_VALUE_2': 'Authorization: Basic ' + basic,
+    }
 
 
 def run_tool(name, arguments, coordination):
     if name == 'ListCompanyCredentials':
         if arguments:
             raise ModelError('invalid_arguments', 'ListCompanyCredentials takes no arguments.')
-        names = _request(coordination).get('names')
-        if not isinstance(names, list):
-            raise ModelError('vault_unavailable', 'Company Key Vault returned an invalid response.')
-        return json.dumps({'names': [item for item in names if isinstance(item, str) and _SECRET.fullmatch(item)]})
+        _authorize(coordination)
+        try:
+            names = company_key_vault.runtime_names()
+        except company_key_vault.VaultError:
+            raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.') from None
+        return json.dumps({'names': names})
 
     repository = arguments.get('repository')
     if (set(arguments) != {'credential', 'repository'} or not isinstance(repository, str)

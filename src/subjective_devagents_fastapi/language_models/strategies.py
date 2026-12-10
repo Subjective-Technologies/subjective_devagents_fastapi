@@ -1025,14 +1025,16 @@ def bash_file_diffs(before: dict, identity, transport: ProcessTransport, cancell
 
 
 def execute_agent_tool(name: str, arguments: dict, identity, transport: ProcessTransport,
-                       cancelled: Cancelled, timeout: float, emit: Emit) -> str:
-    """Runs one tool call. Raises ToolAbort when the whole turn must stop, not just this call."""
+                       cancelled: Cancelled, timeout: float, emit: Emit, env_override: dict | None = None) -> str:
+    """Runs one tool call. Raises ToolAbort when the whole turn must stop, not just this call.
+
+    env_override reaches only this Bash command (a runtime push with a vault credential)."""
     if name == "Bash":
         command = str(arguments.get("command") or "").strip()
         if not command:
             return "Error: command is required."
         return _run_bounded(("sh", "-c", command), "", identity, transport, cancelled, timeout,
-                            env_override=project_toolchain_env(command, identity))
+                            env_override={**project_toolchain_env(command, identity), **(env_override or {})})
     if name == "Read":
         path = str(arguments.get("file_path") or "").strip()
         if not path:
@@ -1657,6 +1659,20 @@ class ApiAgent(ModelStrategy):
                 return f'Error: {error.code}: {error}'
             emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': True})
             return result
+        push_credential = None
+        if name == 'PushWithCompanyCredential':
+            # Runs as the literal Bash push it stands for, through every guard a push has;
+            # only the Git configuration carrying the vault token is added, for this command.
+            from ..vault_context import push_command
+            from ..channel_coordination import ChannelSession as _Session
+            if not isinstance(coordination, _Session) or identity.ssh_host:
+                return 'Error: vault_access_denied: Pushing with a company credential needs a company assignment on this server.'
+            try:
+                command = push_command(arguments, identity.workspace)
+            except ModelError as error:
+                return f'Error: {error.code}: {error}'
+            push_credential = str(arguments['credential'])
+            name, arguments = 'Bash', {'command': command}
         if not fenced and not identity.ssh_host and name != "AskUser":
             # Task folder (TAGGY-3532): a nested repository appears the first time a tool
             # names a path in it (or a lease names it), before the guard looks for its Git top level.
@@ -1686,6 +1702,14 @@ class ApiAgent(ModelStrategy):
                 if publishing:
                     coordination.publication_problem = (error.code, str(error))
                 return coordination_refusal(error, name, arguments, emit)
+        push_env = None
+        if push_credential:
+            from ..vault_context import push_environment
+            try:
+                push_env = push_environment(coordination, push_credential)
+            except ModelError as error:
+                coordination.publication_problem = (error.code, str(error))
+                return f'Error: {error.code}: {error}'
         git_runner = None
         proven_before = (len(coordination.publication_results) + len(coordination.direct_pushes)) if publishing else 0
         if name == 'Bash' and isinstance(coordination, ChannelSession) and not identity.ssh_host:
@@ -1699,7 +1723,7 @@ class ApiAgent(ModelStrategy):
                     return None
                 try:
                     text = _run_bounded(("git", "-C", str(folder), *args), "", identity, transport,
-                                        cancelled, min(10, remaining))
+                                        cancelled, min(10, remaining), env_override=push_env)
                 except ToolAbort:
                     return None
                 if text.startswith("Error:") or "[exit code " in text or "[truncated]" in text:
@@ -1777,7 +1801,8 @@ class ApiAgent(ModelStrategy):
         try:
             publication_command = getattr(coordination, 'publication_command', None) if name == 'Bash' else None
             execution_arguments = {**arguments, 'command': publication_command} if publication_command else arguments
-            result = execute_agent_tool(name, execution_arguments, identity, transport, cancelled, timeout, emit)
+            result = execute_agent_tool(name, execution_arguments, identity, transport, cancelled, timeout, emit,
+                                        **({'env_override': push_env} if push_env else {}))
         except ToolAbort as abort:
             emit("tool_result", {
                 "tool_call_id": call_id, "name": name, "ok": False,

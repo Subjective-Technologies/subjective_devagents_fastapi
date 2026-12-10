@@ -69,7 +69,10 @@ PUBLISH_SYSTEM = {
         "asks you to publish: commit inside each repository whose files you changed (for a submodule, "
         "inside the submodule) with a message that names the task, then push each of those commits to "
         "that repository's main branch: `git -C <repo> fetch origin`, rebase onto origin/main if it moved, "
-        "then `git -C <repo> push origin HEAD:main`. Leave the parent repository's submodule pointer alone. "
+        "then `git -C <repo> push origin HEAD:main`. If that push has no credentials (publickey or "
+        "authentication refused) and the PushWithCompanyCredential tool is available, push with it instead, "
+        "naming a GitHub token from ListCompanyCredentials (usually GITHUB_TOKEN). Never ask for or copy a token. "
+        "Leave the parent repository's submodule pointer alone. "
         "A push to main starts the repository's CI deploy. The runtime verifies the commit and the push itself."),
 }
 

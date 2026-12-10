@@ -255,8 +255,8 @@ state = AppState()
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    from .vault_context import seal_runtime_token
-    seal_runtime_token()
+    from .company_key_vault import seal_key
+    seal_key()
     application.state.language_model = None
     loop = asyncio.get_running_loop()
     state.hub = EventHub(loop)
@@ -356,6 +356,8 @@ async def lifespan(application: FastAPI):
 app = FastAPI(title="Subjective DevAgents", lifespan=lifespan)
 app.include_router(language_model_router)
 app.include_router(scheduler_router)
+from .company_key_vault import router as company_key_vault_router  # noqa: E402
+app.include_router(company_key_vault_router)
 
 def _serve_ui() -> bool:
     """False on the Hetzner API host. Set SUBJECTIVE_DEVAGENTS_SERVE_UI=1 to ship HTML too."""
