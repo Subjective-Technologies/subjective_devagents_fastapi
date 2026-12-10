@@ -99,8 +99,21 @@ def create(base: str | Path, name: str) -> Path:
     if (folder / '.git').exists():
         return folder
     (base / FOLDER).mkdir(exist_ok=True)
+    _exclude(base, f'/{FOLDER}/')
     _add_worktree(base, folder, branch_for(folder))
     return folder
+
+
+def _exclude(repository: Path, pattern: str) -> None:
+    """Keep task folders out of the base's `git status` without touching its .gitignore."""
+    code, exclude, _ = _git(repository, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude', timeout=10)
+    if code or not exclude:
+        return
+    exclude = Path(exclude)
+    lines = exclude.read_text().splitlines() if exclude.exists() else []
+    if pattern not in lines:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text('\n'.join(lines + [pattern]) + '\n')
 
 
 def task_root(workspace: str | Path) -> tuple[Path, Path] | None:

@@ -503,6 +503,15 @@ def _b64url(value: str) -> str:
     return base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii").rstrip("=")
 
 
+def company_workspace() -> str:
+    """/<company>/<company>/workspace on a company server, when it is a folder; otherwise ''."""
+    from . import architecture_file, auth
+    root = architecture_file.company_root(auth.expected_company_name())
+    if root is None:
+        return ""
+    folder = root / "workspace"
+    return str(folder) if folder.is_dir() else ""
+
 class LlmService:
     def __init__(
         self,
@@ -1163,11 +1172,18 @@ class LlmService:
 
         `self.root` is this service's client bundle (subjective_chat on the VPS), not the
         repository agents are asked to change, so a dashboard agent created there could not
-        find the code it was talking about. SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE names that
-        repository instead. An SSH chat's workspace is a host name, so it never takes this.
+        find the code it was talking about. On a company server the company's code is always
+        at /<company>/<company>/workspace (usually a symlink to the clone of its main
+        repository), so agents work there. Elsewhere SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE names
+        that repository. An SSH chat's workspace is a host name, so it never takes this.
         """
+        if provider == "ssh":
+            return self.root
+        company = company_workspace()
+        if company:
+            return company
         configured = os.environ.get("SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE", "").strip()
-        return configured if configured and provider != "ssh" else self.root
+        return configured or self.root
 
     def create_conversation(
         self, provider: Any = None, name: str = "", workspace: str = "", os_user: str = "",

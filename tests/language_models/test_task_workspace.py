@@ -245,3 +245,29 @@ def test_materialize_names_the_missing_token_when_a_submodule_cannot_be_cloned(t
     # An empty folder that is not a submodule is just a folder.
     (root / 'empty').mkdir()
     assert task_workspace.materialize(folder, 'empty/x', lambda: pytest.fail('no clone')) == []
+
+
+def test_agents_work_in_the_company_workspace_when_the_server_has_one(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from subjective_devagents_fastapi import llm_service
+    service = SimpleNamespace(root='/bundle')
+    default = lambda provider: llm_service.LlmService._default_workspace(service, provider)
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_ARCHITECTURE_ROOT', str(tmp_path))
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_COMPANY_NAME', 'Subjective Technologies')
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE', '/subjective')
+    assert default('claude') == '/subjective'          # no company workspace yet
+    clone = tmp_path / 'subjective_technologies' / 'subjective_technologies' / 'subjective'
+    clone.mkdir(parents=True)
+    (clone.parent / 'workspace').symlink_to('subjective/')
+    assert default('claude') == str(clone.parent / 'workspace')
+    assert default('ssh') == '/bundle'
+    monkeypatch.delenv('SUBJECTIVE_DEVAGENTS_COMPANY_NAME')
+    from subjective_devagents_fastapi import auth
+    monkeypatch.setattr(auth, 'COMPANY_NAME_FILE', tmp_path / 'missing')
+    assert default('claude') == '/subjective'
+
+
+def test_task_folders_stay_out_of_the_base_status(base):
+    task_workspace.create(base, 'taggy-4-abc')
+    (base / '.gitignore').write_text('services/svc/\n')   # the company repo does not ignore them
+    assert git(base, 'status', '--porcelain', '--', '.worktrees') == ''
