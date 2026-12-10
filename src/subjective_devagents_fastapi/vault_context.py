@@ -97,14 +97,19 @@ def read_value(coordination, name):
     return value
 
 
-def push_command(arguments, workspace):
-    """The literal push the runtime runs for PushWithCompanyCredential. Holds no secret."""
+def push_target(arguments, workspace):
+    """(repository folder, branch) of a PushWithCompanyCredential call."""
     repository, branch = arguments.get('repository'), arguments.get('branch', 'main')
     if (not set(arguments) <= {'credential', 'repository', 'branch'} or not isinstance(repository, str)
             or not repository.strip() or not isinstance(branch, str) or not _BRANCH.fullmatch(branch)
             or '..' in branch or not isinstance(arguments.get('credential'), str)):
         raise ModelError('invalid_arguments', 'Provide a vault credential name, a repository folder and a branch.')
-    folder = os.path.normpath(os.path.join(workspace or '/', repository.strip()))
+    return os.path.normpath(os.path.join(workspace or '/', repository.strip())), branch
+
+
+def push_command(arguments, workspace):
+    """The literal push the runtime runs for PushWithCompanyCredential. Holds no secret."""
+    folder, branch = push_target(arguments, workspace)
     return f'git -C {shlex.quote(folder)} push origin HEAD:{branch}'
 
 

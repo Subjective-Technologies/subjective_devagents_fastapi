@@ -9,6 +9,7 @@ import logging
 import os
 import pwd
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -1660,15 +1661,17 @@ class ApiAgent(ModelStrategy):
             emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': True})
             return result
         push_credential = None
+        push_fetch = None
         if name == 'PushWithCompanyCredential':
             # Runs as the literal Bash push it stands for, through every guard a push has;
             # only the Git configuration carrying the vault token is added, for this command.
-            from ..vault_context import push_command
+            from ..vault_context import push_command, push_target
             from ..channel_coordination import ChannelSession as _Session
             if not isinstance(coordination, _Session) or identity.ssh_host:
                 return 'Error: vault_access_denied: Pushing with a company credential needs a company assignment on this server.'
             try:
                 command = push_command(arguments, identity.workspace)
+                push_fetch = push_target(arguments, identity.workspace)
             except ModelError as error:
                 return f'Error: {error.code}: {error}'
             push_credential = str(arguments['credential'])
@@ -1715,6 +1718,25 @@ class ApiAgent(ModelStrategy):
             except ModelError as error:
                 coordination.publication_problem = (error.code, str(error))
                 return f'Error: {error.code}: {error}'
+            # The push guard compares HEAD with the remote branch, which needs the remote's
+            # commits here; without a credential nothing could fetch them (TAGGY-3573).
+            folder, branch = push_fetch
+            try:
+                fetched = _run_bounded(("git", "-C", folder, "fetch", "--quiet", "origin", branch), "", identity,
+                                       transport, cancelled, min(timeout, 300), env_override=push_env)
+            except ToolAbort as abort:
+                return abort.result
+            if fetched.startswith("Error:") or "[exit code " in fetched:
+                coordination.publication_problem = ('PUSH_FETCH_FAILED', fetched[-300:])
+                return f"Error: PUSH_FETCH_FAILED: git fetch origin {branch} with {push_credential} failed: {fetched[-300:]}"
+            behind = _run_bounded(("git", "-C", folder, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD"), "",
+                                  identity, transport, cancelled, 30)
+            if "[exit code 1]" in behind:
+                message = (f"origin/{branch} has commits this branch does not contain. It is fetched now: "
+                           f"run cd {shlex.quote(folder)} && git rebase origin/{branch}, check the result, "
+                           f"then call PushWithCompanyCredential again.")
+                coordination.publication_problem = ('PUSH_NOT_FAST_FORWARD', message)
+                return f"Error: PUSH_NOT_FAST_FORWARD: {message}"
         git_runner = None
         proven_before = (len(coordination.publication_results) + len(coordination.direct_pushes)) if publishing else 0
         if name == 'Bash' and isinstance(coordination, ChannelSession) and not identity.ssh_host:

@@ -257,6 +257,65 @@ def test_agent_push_runs_through_the_push_guards_with_the_vault_config(repo, mon
     assert any(call['op'] == 'acquire' and call.get('automatic') for call in journal.calls)
 
 
+def test_agent_push_fetches_with_the_credential_and_asks_for_a_rebase_when_main_moved(repo, monkeypatch, tmp_path):  # noqa: F811
+    """TAGGY-3573: the remote's main had commits this server never fetched (no SSH key), so the
+    push guard refused with 'Fetch the remote before pushing'. The tool now fetches with the token."""
+    _create()
+    bare = run(repo, 'git', 'remote', 'get-url', 'origin')
+    other = tmp_path / 'other'
+    run(tmp_path, 'git', 'clone', '-q', bare, str(other))
+    run(other, 'git', 'config', 'user.email', 'o@example.com')
+    run(other, 'git', 'config', 'user.name', 'o')
+    (other / 'b.txt').write_text('someone else\n')
+    run(other, 'git', 'add', 'b.txt')
+    run(other, 'git', 'commit', '-qm', 'Someone else')
+    run(other, 'git', 'push', '-q', 'origin', 'HEAD:main')
+    moved = run(other, 'git', 'rev-parse', 'HEAD')
+    run(repo, 'git', 'remote', 'set-url', 'origin', 'git@github.com:Example/Repo.git')
+    real = vault_context.push_environment
+
+    def to_local_remote(coordination, credential):
+        env = real(coordination, credential)
+        return {**env, 'GIT_CONFIG_KEY_0': f'url.{bare}.insteadOf', 'GIT_CONFIG_VALUE_0': 'git@github.com:Example/Repo.git'}
+
+    monkeypatch.setattr(vault_context, 'push_environment', to_local_remote)
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    session.delegation = {'owner_id': 'owner-user'}
+    session.lease_id = None
+    command = 'git commit -qam "Deliver this task"'
+    (repo / 'a.txt').write_text('a\nchange\n')
+    session.check_publication(command)
+    run(repo, 'git', 'commit', '-qam', 'Deliver this task')
+    session.after_bash(command)
+    monkeypatch.setenv('K', 'test-key')
+
+    push = tool_call('push', 'PushWithCompanyCredential', credential='GITHUB_TOKEN', repository=str(repo))
+
+    def turn(*calls_then_answer):
+        *calls, answer = calls_then_answer
+        with ScriptedProxy([completion(tool_calls=[call]) for call in calls] + [completion(content=answer)]) as proxy:
+            request = ModelRequest('turn', replace(session.identity, api_base_url=proxy.url), 'Push the commit.',
+                                   timeout=10, coordination=session)
+            return ApiAgent().run(request, lambda *_: None, lambda: False), proxy
+
+    outcome, _ = turn(push, 'Needs a rebase.')
+    assert outcome.error_code == 'PUSH_NOT_FAST_FORWARD' and 'git rebase origin/main' in outcome.text
+    assert run(repo, 'git', 'rev-parse', 'origin/main') == moved          # fetched with the token
+    assert run(repo, 'git', 'ls-remote', bare, 'refs/heads/main').split()[0] == moved
+    assert 'extraheader' not in run(repo, 'git', 'config', '--list').lower()
+    # The agent rebases as told. A direct-execution session attributes the rebased commit to
+    # the task (_attribute_direct_commits, covered elsewhere); this legacy session is told so.
+    session.publication_problem = None
+    run(repo, 'git', 'rebase', '-q', 'origin/main')
+    journal.owners[(str(repo), run(repo, 'git', 'rev-parse', 'HEAD'))] = journal.state['task_revision']
+    outcome, _ = turn(push, 'Pushed.')
+    sha = run(repo, 'git', 'rev-parse', 'HEAD')
+    assert run(repo, 'git', 'rev-parse', 'HEAD~1') == moved, outcome
+    assert run(repo, 'git', 'ls-remote', bare, 'refs/heads/main').split()[0] == sha, outcome
+    assert ('origin/main', sha) in session.publication_results
+
+
 @pytest.mark.skipif(sys.platform != 'linux' or os.geteuid() == 0, reason='tests same-UID Linux agent shells')
 def test_vault_key_is_unavailable_to_a_same_uid_shell():
     result = subprocess.run(
