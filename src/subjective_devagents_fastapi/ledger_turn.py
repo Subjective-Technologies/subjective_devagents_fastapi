@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -57,11 +58,27 @@ SYSTEM = (
     "returns any failure to you; your own claims do not count as verification."
 )
 
+PUBLISH_SYSTEM = {
+    "commit": (
+        "\nPublishing for this chat: commit. When the runtime reports that your checks pass it asks you "
+        "to commit: commit inside each repository whose files you changed (for a submodule, inside the "
+        "submodule) with a message that names the task. Leave the parent repository's submodule pointer "
+        "alone. The runtime verifies the commit itself."),
+    "push": (
+        "\nPublishing for this chat: commit and push. When the runtime reports that your checks pass it "
+        "asks you to publish: commit inside each repository whose files you changed (for a submodule, "
+        "inside the submodule) with a message that names the task, then push each of those commits to "
+        "that repository's main branch: `git -C <repo> fetch origin`, rebase onto origin/main if it moved, "
+        "then `git -C <repo> push origin HEAD:main`. Leave the parent repository's submodule pointer alone. "
+        "A push to main starts the repository's CI deploy. The runtime verifies the commit and the push itself."),
+}
+
 MAX_CRITERIA = 12
 MAX_ATTEMPTS = 8
 STALL_LIMIT = 2
 MAX_REPLANS = 1
 MAX_REVIEWS = 2
+MAX_PUBLISH_ATTEMPTS = 3
 CHECK_SECONDS = 600.0
 OUTPUT_TAIL = 3000
 DIFF_LIMIT = 60000
@@ -99,6 +116,12 @@ class LedgerTurn:
     written: set[str] = field(default_factory=set)
     last: dict[str, tuple[bool, str]] = field(default_factory=dict)
     review_note: str = ""
+    # The chat's Publish setting: off, commit, or push (commit and push to main).
+    publish: str = "off"
+    started: float = field(default_factory=time.time)
+    approved: bool = False
+    publish_attempts: int = 0
+    published: dict[str, tuple[bool, str]] = field(default_factory=dict)
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
@@ -106,7 +129,7 @@ class LedgerTurn:
         return {"Ledger": LEDGER_TOOL}
 
     def system(self) -> str:
-        return SYSTEM
+        return SYSTEM + PUBLISH_SYSTEM.get(self.publish, "")
 
     def handles(self, name: str) -> bool:
         return name == "Ledger"
@@ -194,7 +217,7 @@ class LedgerTurn:
         failing = [key for key, (ok, _) in results.items() if not ok]
         emit("activity", {"text": f"Ledger: {passed} of {len(results)} checks passed (attempt {self.attempts})"})
         if not failing:
-            if self.ledger.size == "large":
+            if self.ledger.size == "large" and not self.approved:
                 verdict = await self._review(text, run, ask, emit, model)
                 if verdict is not None:
                     if self.reviews >= MAX_REVIEWS:
@@ -203,6 +226,11 @@ class LedgerTurn:
                             error_code="LEDGER_REVIEW_REJECTED")
                     return "continue", ("All checks pass, but the independent review asks for changes. "
                                         "Address them, then finish again:\n" + verdict)
+                self.approved = True
+            if self.publish in PUBLISH_SYSTEM and self.wrote:
+                outcome = self._publish(text, results, run, emit)
+                if outcome is not None:
+                    return outcome
             return "accept", self._report(text, results, None)
         if self.attempts >= MAX_ATTEMPTS:
             return "stop", ModelResult("blocked", self._report(text, results, f"BLOCKED: checks still fail after "
@@ -222,6 +250,68 @@ class LedgerTurn:
                                 "approach, then finish again.\n\n" + details)
         return "continue", (f"The runtime ran your checks: {passed} of {len(results)} pass. Fix the failures, "
                             "then finish again.\n\n" + details)
+
+    def _publish(self, text, results, run, emit):
+        """Verify the commit (and push) the Publish setting asks for. None when it is done."""
+        from .language_models.contracts import ModelResult
+
+        steps = [("committed", self._committed_check())]
+        if self.publish == "push":
+            steps.append(("pushed", self._pushed_check()))
+        self.published = {}
+        for key, command in steps:
+            output = run(command, CHECK_SECONDS)
+            if isinstance(output, ModelResult) and output.error_code == "tool_timed_out":
+                output = "Error: the check did not finish in time."
+            if isinstance(output, ModelResult):
+                return "stop", output
+            output = str(output)
+            ok = not output.startswith("Error:") and "[exit code " not in output
+            self.published[key] = (ok, output)
+            if not ok:
+                break
+        if all(ok for ok, _ in self.published.values()) and len(self.published) == len(steps):
+            emit("activity", {"text": "Ledger: " + ("committed and pushed" if self.publish == "push" else "committed")
+                              + ", verified by the runtime"})
+            return None
+        self.publish_attempts += 1
+        key, (_ok, output) = next((key, value) for key, value in self.published.items() if not value[0])
+        if self.publish_attempts >= MAX_PUBLISH_ATTEMPTS:
+            return "stop", ModelResult("blocked", self._report(
+                text, results, f"BLOCKED: publishing did not complete ({key} check failed)."),
+                error_code="LEDGER_PUBLISH_FAILED")
+        emit("activity", {"text": f"Ledger: publishing not complete ({key})"})
+        task = ("commit your changes" if self.publish == "commit"
+                else "commit your changes and push them to main")
+        return "continue", (f"All checks pass{' and the review approved' if self.approved else ''}. Publishing "
+                            f"is on for this chat: {task} as described in your instructions, then finish "
+                            f"again. The runtime's {key} check says:\n{_tail(output)}")
+
+    def _committed_check(self) -> str:
+        """Clean working trees everywhere (submodule pointers aside) and a commit made in this task."""
+        return (f"cd {_quote(self.workspace or '.')} && out=$({{ git status --porcelain --ignore-submodules=all; "
+                "git submodule foreach --quiet --recursive "
+                "'git status --porcelain --ignore-submodules=all | sed \"s|^|$displaypath: |\"'; } 2>&1); "
+                "if [ -n \"$out\" ]; then echo 'Uncommitted changes:'; echo \"$out\" | head -n 40; exit 1; fi; "
+                + self._new_commit_loop("echo \"$r: committed $(git -C \"$r\" rev-parse --short HEAD)\"") +
+                "if [ \"$n\" = 0 ]; then echo 'No commit from this task was found.'; exit 1; fi")
+
+    def _pushed_check(self) -> str:
+        """Every commit made in this task is on its repository's origin default branch."""
+        return (f"cd {_quote(self.workspace or '.')} && fail=0; "
+                + self._new_commit_loop(
+                    "d=$(git -C \"$r\" symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main); "
+                    "git -C \"$r\" fetch -q origin 2>/dev/null; "
+                    "if git -C \"$r\" merge-base --is-ancestor HEAD \"$d\" 2>/dev/null; "
+                    "then echo \"$r: $(git -C \"$r\" rev-parse --short HEAD) is on $d\"; "
+                    "else echo \"$r: $(git -C \"$r\" rev-parse --short HEAD) is not on $d\"; fail=1; fi") +
+                "if [ \"$n\" = 0 ]; then echo 'No commit from this task was found.'; exit 1; fi; exit $fail")
+
+    def _new_commit_loop(self, body: str) -> str:
+        """Shell loop over the repositories (workspace and submodules) whose HEAD was committed in this task."""
+        return ("n=0; for r in . $(git submodule foreach --quiet --recursive 'echo $displaypath'); do "
+                f"[ \"$(git -C \"$r\" log -1 --format=%ct HEAD 2>/dev/null || echo 0)\" -ge {int(self.started)} ] "
+                "|| continue; n=$((n+1)); " + body + "; done; ")
 
     async def _review(self, text, run, ask, emit, model):
         """One fresh, read-only model call. None means approved (or review unavailable)."""
@@ -286,7 +376,9 @@ class LedgerTurn:
         for top in roots:
             # --submodule=diff shows the edits inside a submodule (a website folder, say), where
             # a plain diff only says "Subproject commit ...-dirty" and the reviewer sees nothing.
-            output = run(f"git -C {_quote(top)} diff HEAD --submodule=diff", 60.0)
+            # Diff from the commit before this task, so changes it already committed stay visible.
+            output = run(f"cd {_quote(top)} && base=$(git rev-list -n1 --before=@{int(self.started)} HEAD 2>/dev/null); "
+                         "git diff \"${base:-HEAD}\" --submodule=diff", 60.0)
             if not isinstance(output, ModelResult) and not output.startswith("Error:"):
                 parts.append(f"# {top}\n{output}")
             created = run(f"cd {_quote(top)} && {{ git ls-files --others --exclude-standard; "
@@ -330,6 +422,10 @@ class LedgerTurn:
         note = getattr(self, "review_note", "")
         if note:
             lines.append(note)
+        for key, (ok, output) in self.published.items():
+            lines.append(f"- [{'pass' if ok else 'FAIL'}] {key}: " + _tail(output, 600).strip().replace("\n", "; "))
+        if self.publish == "off" and self.wrote:
+            lines.append("Publish is off for this chat: the changes are left uncommitted.")
         report = "\n".join(lines)
         return f"{headline}\n\n{text}\n{report}" if headline else f"{text}\n{report}"
 
@@ -383,6 +479,8 @@ def _has_changes(diff: str) -> bool:
     return False
 
 
-def ledger_turn_hooks(identity) -> LedgerTurn:
+def ledger_turn_hooks(identity, parameters=None) -> LedgerTurn:
     """The factory the ledger_v1 ExecutionPolicy names: fresh state for every turn."""
-    return LedgerTurn(workspace=str(getattr(identity, "workspace", "") or ""))
+    publish = (parameters or {}).get("publish", "off")
+    return LedgerTurn(workspace=str(getattr(identity, "workspace", "") or ""),
+                      publish=publish if publish in PUBLISH_SYSTEM else "off")

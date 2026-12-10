@@ -186,6 +186,10 @@ def _execute_approved(service, job):
                                       binding['agent_id'], binding['channel_id'])
         channel.verification = selected.sandbox == 'read-only' and (selected.test_exec or selected.build_exec)
         channel.scheduler = scheduler
+        settings = execution.get('scheduler_parameters')
+        channel.scheduler_parameters = ({key: value for key, value in settings.items()
+                                         if isinstance(key, str) and isinstance(value, str)}
+                                        if isinstance(settings, dict) else {})
         if scheduler:
             channel.scheduler_assignment = Assignment(
                 binding['agent_id'], execution.get('manager_agent_id'),

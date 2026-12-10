@@ -1,10 +1,16 @@
-from .models import Action, ExecutionOutcome, ExecutionPolicy, SchedulerDecision, SchedulerError, SchedulerMetadata, TaskRequest
+from .models import (
+    Action, ExecutionOutcome, ExecutionPolicy, SchedulerDecision, SchedulerError, SchedulerMetadata, SchedulerParameter,
+    TaskRequest,
+)
 
 
 class SimpleV1:
     metadata = SchedulerMetadata(
         'simple_v1', '1.0.0', 'Direct LLM',
         'One LLM executes the request directly with authorized computer tools. No handoffs or specialized role required.',
+        parameters=(SchedulerParameter(
+            'agent', 'Agent', 'agent', 'The AI user that answers a message that @mentions nobody. '
+            'Empty: the only AI user of the chat, or you are asked to address one.', write_access=True),),
     )
     execution_policy = ExecutionPolicy(
         guard_coder_scoping=False, auto_acquire_write=True, fixed_deadline=True,
@@ -32,6 +38,9 @@ class SimpleV1:
             raise SchedulerError('SCHEDULER_AGENT_UNAVAILABLE',
                                  'The addressed AI user lacks authorized workspace write access')
         if not request.addressed:
+            chosen = request.parameters.get('agent')
+            if chosen in eligible:
+                return SchedulerDecision(Action.DISPATCH_AGENT, (chosen,))
             if len(eligible) == 1:
                 return SchedulerDecision(Action.DISPATCH_AGENT, eligible)
             if request.default_agent in eligible:

@@ -1,5 +1,5 @@
 """Planning for Chat using existing company authorization."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import hmac
 import os
@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 from . import configured_registry
-from .models import SchedulerError, SchedulerPin, TaskRequest
+from .models import SchedulerError, SchedulerPin, TaskRequest, validate_parameters
 from .selector import select
 
 
@@ -33,6 +33,8 @@ class PlanRequest(BaseModel):
     active_agent: Identifier | None = None
     unbound_agents: list[Identifier] = Field(default_factory=list, max_length=40)
     coder_agents: list[Identifier] = Field(default_factory=list, max_length=40)
+    parameters: dict[Identifier, Annotated[str, StringConstraints(max_length=128)]] = Field(default_factory=dict,
+                                                                                            max_length=20)
     pinned: SchedulerPin | None = None
     preference: Identifier | None = None
 
@@ -106,8 +108,9 @@ def plan(body: PlanRequest):
     )
     try:
         scheduler = select(configured_registry(), request, pinned=body.pinned, preference=body.preference)
-        decision = scheduler.start(request)
+        parameters = validate_parameters(scheduler.metadata, body.parameters, request)
+        decision = scheduler.start(replace(request, parameters=parameters))
     except SchedulerError as error:
         return JSONResponse(status_code=409, content={'error': error.code, 'message': str(error)})
     return {'scheduler': asdict(scheduler.metadata.pin), 'decision': asdict(decision),
-            'structured_outcomes': not scheduler.execution_policy.parse_legacy_reply}
+            'structured_outcomes': not scheduler.execution_policy.parse_legacy_reply, 'parameters': parameters}

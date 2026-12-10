@@ -13,17 +13,20 @@ and gives large changes one independent read-only review. Built on these finding
 - Khatua et al., CooperBench (arXiv 2601.13295) and Jwalapuram et al., The Illusion of
   Multi-Agent Advantage (arXiv 2606.13003): several writers lose to one.
 
-Outcome mapping is the same as simple_v1. Agent choice too, except that a message that
+Settings per chat (the dialog shown when the strategy is picked): Owner, and Publish
+(off, commit, or commit and push, each verified by the runtime). Outcome mapping is the same as simple_v1. Agent choice too, except that a message that
 addresses nobody in a channel of several AI users goes to the Coder (or, without one, to an
 implementation owner) instead of being refused: one owner does the whole task here.
 """
-from .models import Action, ExecutionPolicy, SchedulerDecision, SchedulerError, SchedulerMetadata
+from .models import (
+    Action, ExecutionPolicy, SchedulerChoice, SchedulerDecision, SchedulerError, SchedulerMetadata, SchedulerParameter,
+)
 from .simple_v1 import SimpleV1
 
 
-def _turn_hooks(identity):
+def _turn_hooks(identity, parameters=None):
     from ..ledger_turn import ledger_turn_hooks
-    return ledger_turn_hooks(identity)
+    return ledger_turn_hooks(identity, parameters)
 
 
 class LedgerV1(SimpleV1):
@@ -31,6 +34,17 @@ class LedgerV1(SimpleV1):
         'ledger_v1', '1.0.0', 'Plan, Build, Verify',
         'One agent plans acceptance checks, builds, and the runtime runs the checks itself; '
         'failures go back to the agent, stalls force a re-plan, large changes get an independent review.',
+        parameters=(
+            SchedulerParameter(
+                'agent', 'Owner', 'agent', 'The AI user that plans, builds and verifies a task that @mentions nobody. '
+                'Empty: the Coder, or another AI user that can write code.', write_access=True),
+            SchedulerParameter(
+                'publish', 'Publish', 'choice', 'What happens after the checks pass. The runtime verifies the '
+                'commit and the push itself; a push to main starts the repository\'s CI deploy.', default='off',
+                choices=(SchedulerChoice('off', 'Leave the changes uncommitted'),
+                         SchedulerChoice('commit', 'Commit'),
+                         SchedulerChoice('push', 'Commit and push to main'))),
+        ),
     )
     execution_policy = ExecutionPolicy(
         guard_coder_scoping=False, auto_acquire_write=True, fixed_deadline=True,

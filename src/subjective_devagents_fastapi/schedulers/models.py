@@ -1,5 +1,5 @@
 """Versioned scheduler inputs and actions. No transport or execution dependencies."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 
@@ -10,6 +10,29 @@ class SchedulerPin:
 
 
 @dataclass(frozen=True)
+class SchedulerChoice:
+    value: str
+    label: str
+
+
+@dataclass(frozen=True)
+class SchedulerParameter:
+    """A setting a person gives a strategy for one chat, in the dialog shown when picking it.
+
+    kind 'agent': one AI user of the chat (write_access: it must be allowed to write).
+    kind 'choice': one of choices. Values travel as strings; the scheduler validates them.
+    """
+    id: str
+    label: str
+    kind: str
+    description: str = ''
+    required: bool = False
+    default: str | None = None
+    choices: tuple[SchedulerChoice, ...] = ()
+    write_access: bool = False
+
+
+@dataclass(frozen=True)
 class SchedulerMetadata:
     id: str
     version: str
@@ -17,6 +40,8 @@ class SchedulerMetadata:
     description: str
     enabled: bool = True
     is_default: bool = False
+    # Settings the person can give this strategy per chat; none for the original strategies.
+    parameters: tuple[SchedulerParameter, ...] = ()
 
     @property
     def pin(self) -> SchedulerPin:
@@ -36,6 +61,8 @@ class TaskRequest:
     active_agent: str | None = None
     default_agent: str | None = None
     unbound_agents: tuple[str, ...] = ()
+    # The chat's validated strategy settings (SchedulerParameter id -> value).
+    parameters: dict = field(default_factory=dict)
     # Agents bound to the Coder role (Chat sends them; older Chat versions send none).
     coder_agents: tuple[str, ...] = ()
 
@@ -98,7 +125,7 @@ class ExecutionPolicy:
     parse_legacy_reply: bool = True
     prompt_suffix: str = ''
     direct_prompt: bool = False
-    # Optional per-turn hooks factory (identity -> hooks object) that the agent loop consults;
+    # Optional per-turn hooks factory ((identity, chat strategy settings) -> hooks object) that the agent loop consults;
     # None for every scheduler that does not supply one, so their turns run unchanged.
     turn_hooks: object = None
 
@@ -107,3 +134,36 @@ class SchedulerError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def validate_parameters(metadata: SchedulerMetadata, values: dict, request: TaskRequest) -> dict:
+    """The chat's settings for this strategy, checked against the roster; defaults filled in.
+
+    Settings saved for another strategy, or an agent that has left, are refused with a message
+    the dialog shows, instead of silently doing something else.
+    """
+    specs = {spec.id: spec for spec in metadata.parameters}
+    unknown = sorted(set(values or {}) - set(specs))
+    if unknown:
+        raise SchedulerError('SCHEDULER_PARAMETER_INVALID', f'{metadata.display_name} has no setting {unknown[0]}')
+    cleaned = {}
+    for spec in metadata.parameters:
+        value = (values or {}).get(spec.id)
+        value = spec.default if value in (None, '') else value
+        if value in (None, ''):
+            if spec.required:
+                raise SchedulerError('SCHEDULER_PARAMETER_REQUIRED', f'Choose {spec.label} for {metadata.display_name}')
+            continue
+        if not isinstance(value, str):
+            raise SchedulerError('SCHEDULER_PARAMETER_INVALID', f'{spec.label} must be text')
+        if spec.kind == 'choice' and value not in {choice.value for choice in spec.choices}:
+            raise SchedulerError('SCHEDULER_PARAMETER_INVALID', f'{spec.label}: {value} is not an option')
+        if spec.kind == 'agent':
+            if value not in request.agents:
+                raise SchedulerError('SCHEDULER_PARAMETER_INVALID',
+                                     f'{spec.label} is no longer an available AI user in this chat')
+            if spec.write_access and request.write_required and value not in request.write_capable_agents:
+                raise SchedulerError('SCHEDULER_PARAMETER_INVALID',
+                                     f'{spec.label} lacks authorized workspace write access')
+        cleaned[spec.id] = value
+    return cleaned

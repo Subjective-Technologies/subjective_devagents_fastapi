@@ -1231,7 +1231,8 @@ class ApiAgent(ModelStrategy):
                 tools.update(vault_context.VAULT_TOOLS)
         # A scheduler may supply per-turn hooks (ledger_v1). None for every other scheduler.
         hooks_factory = getattr(policy, "turn_hooks", None) if policy else None
-        hooks = hooks_factory(identity) if hooks_factory and coordination and not editor_request else None
+        hooks = (hooks_factory(identity, getattr(coordination, "scheduler_parameters", None) or {})
+                 if hooks_factory and coordination and not editor_request else None)
         if hooks:
             tools.update(hooks.tools())
         emit("runtime", {

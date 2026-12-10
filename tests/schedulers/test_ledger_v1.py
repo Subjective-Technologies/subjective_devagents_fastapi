@@ -218,7 +218,7 @@ def finish_with_git(turn, text, diff, ask, created=''):
         commands.append(command)
         if 'rev-parse --show-toplevel' in command:
             return '/w'
-        if ' diff HEAD' in command:
+        if '--submodule=diff' in command:
             return diff
         if 'ls-files --others' in command:
             return created

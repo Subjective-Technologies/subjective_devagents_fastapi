@@ -496,6 +496,8 @@ class ChannelSession:
         # successor after a context handoff. A page-sent turn has no envelope and no successor.
         self.successor_available = False
         self.scheduler = None
+        # The chat's settings for its strategy (from the execution envelope); {} when none.
+        self.scheduler_parameters = {}
         self.security_policy = ''
         self.direct_checks = []
         self.direct_commits = []
