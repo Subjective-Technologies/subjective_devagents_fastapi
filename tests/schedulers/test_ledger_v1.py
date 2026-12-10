@@ -1,0 +1,213 @@
+"""ledger_v1: registration, agent choice, outcome mapping and the per-turn ledger hooks."""
+import asyncio
+import json
+
+import pytest
+
+from subjective_devagents_fastapi.language_models.contracts import ModelResult
+from subjective_devagents_fastapi.ledger_turn import LedgerTurn
+from subjective_devagents_fastapi.schedulers import configured_registry
+from subjective_devagents_fastapi.schedulers.api import PlanRequest, catalog, plan
+from subjective_devagents_fastapi.schedulers.ledger_v1 import LedgerV1
+from subjective_devagents_fastapi.schedulers.models import Action, ExecutionOutcome, SchedulerPin, TaskRequest
+from subjective_devagents_fastapi.schedulers.selector import select
+from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+
+
+def test_registered_beside_the_others_without_becoming_default(monkeypatch):
+    for name in ('COLLABORATION_EXECUTION_MODE', 'COLLABORATION_DEFAULT_SCHEDULER', 'COLLABORATION_DISABLED_SCHEDULERS'):
+        monkeypatch.delenv(name, raising=False)
+    registry = configured_registry()
+    entries = {entry.id: entry for entry in registry.list()}
+    assert set(entries) == {'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1'}
+    assert entries['ledger_v1'].display_name == 'Plan, Build, Verify'
+    assert not entries['ledger_v1'].is_default and entries['legacy_multi_agent'].is_default
+    # Without a preference the existing default still plans the task.
+    assert select(registry, TaskRequest(('ai_a', 'ai_b'))).metadata.id == 'legacy_multi_agent'
+    assert 'ledger_v1' in {entry['id'] for entry in catalog()['schedulers']}
+
+
+def test_can_be_disabled(monkeypatch):
+    monkeypatch.setenv('COLLABORATION_DISABLED_SCHEDULERS', 'ledger_v1')
+    assert 'ledger_v1' not in {entry.id for entry in configured_registry().list(enabled_only=True)}
+
+
+def test_plan_endpoint_picks_the_addressed_agent_with_structured_outcomes(monkeypatch):
+    monkeypatch.delenv('COLLABORATION_DISABLED_SCHEDULERS', raising=False)
+    result = json.loads(json.dumps(plan(PlanRequest(
+        agents=['ai_a', 'ai_b'], addressed=['ai_b'], write_capable_agents=['ai_a', 'ai_b'],
+        write_required=True, preference='ledger_v1'))))
+    assert result['scheduler'] == {'id': 'ledger_v1', 'version': '1.0.0'}
+    assert result['decision']['action'] == 'DISPATCH_AGENT' and result['decision']['agents'] == ['ai_b']
+    assert result['structured_outcomes'] is True
+    pinned = json.loads(json.dumps(plan(PlanRequest(agents=['ai_a', 'ai_b'], active_agent='ai_a',
+                                                    pinned=SchedulerPin('ledger_v1', '1.0.0')))))
+    assert pinned['decision']['agents'] == ['ai_a']
+
+
+@pytest.mark.parametrize('outcome, action', [
+    (ExecutionOutcome('completed'), Action.COMPLETE_TASK),
+    (ExecutionOutcome('blocked', error_code='LEDGER_STALLED'), Action.BLOCK_TASK),
+    (ExecutionOutcome('blocked', decision_id='dec_1'), Action.REQUEST_USER_INPUT),
+    (ExecutionOutcome('failed', error_code='service_restarted'), Action.RESUME_EXECUTION),
+    (ExecutionOutcome('failed', error_code='provider_error'), Action.FAIL_TASK),
+    (ExecutionOutcome('cancelled'), Action.CANCEL_EXECUTION),
+])
+def test_outcomes_match_direct_llm(outcome, action):
+    assert LedgerV1().on_outcome(outcome).action == action == SimpleV1().on_outcome(outcome).action
+
+
+def test_policy_differs_from_direct_llm_only_by_turn_hooks():
+    from dataclasses import replace
+    ledger, direct = LedgerV1.execution_policy, SimpleV1.execution_policy
+    assert ledger.turn_hooks is not None and direct.turn_hooks is None
+    assert replace(ledger, turn_hooks=None) == direct
+    assert isinstance(ledger.turn_hooks(type('Identity', (), {'workspace': '/w'})()), LedgerTurn)
+
+
+# --- the per-turn hooks -------------------------------------------------------------------
+
+PLAN = {'action': 'plan', 'goal': 'Set value to after', 'steps': ['edit', 'check'], 'size': 'small',
+        'criteria': [{'id': 'value', 'text': 'value.txt says after', 'check': 'grep -qx after value.txt'},
+                     {'id': 'looks', 'text': 'Reads well', 'check': None}]}
+
+
+def events():
+    seen = []
+    return seen, lambda kind, data: seen.append((kind, data))
+
+
+def finish(turn, text, outputs, ask=None):
+    """Run finish() with scripted check outputs (a list consumed in order)."""
+    queue = list(outputs)
+
+    def run(command, _seconds):
+        return queue.pop(0)
+
+    async def no_model(_messages):
+        raise AssertionError('no review expected')
+
+    seen, emit = events()
+    return asyncio.run(turn.finish(text, run, ask or no_model, emit, 'model')), seen
+
+
+def test_question_without_changes_is_answered_directly():
+    turn = LedgerTurn()
+    assert turn.before_tool('Read', {'file_path': 'x'}) is None
+    assert turn.before_tool('Bash', {'command': 'ls -la'}) is None
+    (action, text), _ = finish(turn, 'The answer is 4.', [])
+    assert (action, text) == ('accept', 'The answer is 4.')
+
+
+def test_changes_need_a_plan_first():
+    turn = LedgerTurn()
+    refusal = turn.before_tool('Write', {'file_path': '/w/value.txt', 'content': 'x'})
+    assert refusal.startswith('Error: LEDGER_PLAN_REQUIRED')
+    assert turn.before_tool('Bash', {'command': 'rm -f value.txt'}).startswith('Error: LEDGER_PLAN_REQUIRED')
+    assert turn.call('Ledger', PLAN).startswith('Ledger recorded: 2 criteria, 1 checked by the runtime')
+    assert turn.before_tool('Write', {'file_path': '/w/value.txt', 'content': 'x'}) is None
+    assert turn.call('Ledger', PLAN).startswith('Error: LEDGER_EXISTS')
+
+
+@pytest.mark.parametrize('criteria, message', [
+    ([], 'at least one criterion'),
+    ([{'id': 'a', 'text': 't', 'check': 'true'}], 'real command'),
+    ([{'id': 'a', 'text': 't', 'check': 'echo ok'}], 'real command'),
+    ([{'id': 'a', 'text': 't'}, {'id': 'a', 'text': 'u'}], 'unique'),
+    ([{'id': 'a b', 'text': 't'}], 'unique'),
+])
+def test_invalid_ledgers_are_refused(criteria, message):
+    result = LedgerTurn().call('Ledger', {**PLAN, 'criteria': criteria})
+    assert result.startswith('Error: LEDGER_INVALID') and message in result
+
+
+def test_failures_go_back_then_pass_is_reported_with_human_checks():
+    turn = LedgerTurn()
+    turn.call('Ledger', PLAN)
+    (action, feedback), seen = finish(turn, 'Done.', ['grep: value.txt: No such file\n[exit code 2]'])
+    assert action == 'continue' and '0 of 1 pass' in feedback and 'No such file' in feedback
+    assert ('activity', {'text': 'Ledger: 0 of 1 checks passed (attempt 1)'}) in seen
+    (action, text), _ = finish(turn, 'Done now.', ['(no output)'])
+    assert action == 'accept'
+    assert text.startswith('Done now.')
+    assert '[pass] value: value.txt says after (`grep -qx after value.txt`)' in text
+    assert '[for you to check] looks: Reads well' in text
+
+
+def test_stall_forces_one_replan_then_blocks():
+    turn = LedgerTurn()
+    turn.call('Ledger', PLAN)
+    fail = 'mismatch\n[exit code 1]'
+    assert finish(turn, 'a', [fail])[0][0] == 'continue'   # first attempt sets the baseline
+    assert finish(turn, 'b', [fail])[0][0] == 'continue'   # stall 1
+    action, feedback = finish(turn, 'c', [fail])[0]          # stall 2: re-plan required
+    assert action == 'continue' and 'action=replan' in feedback
+    assert turn.call('Ledger', {**PLAN, 'action': 'replan'}).startswith('Error: LEDGER_INVALID: replan needs a reason')
+    replanned = {**PLAN, 'action': 'replan', 'reason': 'wrong file',
+                 'criteria': [{'id': 'value', 'text': 'value.txt says after', 'check': 'grep -qx after ./value.txt'}]}
+    assert turn.call('Ledger', replanned).startswith('Ledger recorded')
+    assert turn.call('Ledger', {**replanned, 'reason': 'again'}).startswith('Error: LEDGER_REPLAN_LIMIT')
+    finish(turn, 'd', [fail])
+    finish(turn, 'e', [fail])
+    (action, result), _ = finish(turn, 'f', [fail])
+    assert action == 'stop' and isinstance(result, ModelResult)
+    assert result.status == 'blocked' and result.error_code == 'LEDGER_STALLED'
+    assert 'Re-planned: wrong file' in result.text and 'Criteria changed during the task' in result.text
+
+
+def test_attempts_are_bounded_even_with_progress():
+    turn = LedgerTurn()
+    many = [{'id': f'c{i}', 'text': f'criterion {i}', 'check': f'test -f f{i}'} for i in range(10)]
+    turn.call('Ledger', {**PLAN, 'criteria': many})
+    for attempt in range(1, 9):
+        outputs = ['ok'] * attempt + ['[exit code 1]'] * (10 - attempt)
+        (action, value), _ = finish(turn, 'x', outputs)
+    assert action == 'stop' and value.error_code == 'LEDGER_ATTEMPTS_EXHAUSTED'
+
+
+def test_large_change_gets_one_independent_review():
+    turn = LedgerTurn(workspace='/w')
+    turn.call('Ledger', {**PLAN, 'size': 'large'})
+    turn.before_tool('Write', {'file_path': '/w/value.txt', 'content': 'after'})
+    verdicts = iter(['CHANGES\n1. Missing newline', 'APPROVE'])
+    seen_prompts = []
+
+    async def reviewer(messages):
+        seen_prompts.append(messages)
+        return {'content': next(verdicts)}, 'stop', {'input_tokens': 10}
+
+    git = ['/w', 'diff --git a/value.txt b/value.txt', '/w', 'diff']
+    (action, feedback), _ = finish(turn, 'Done.', ['(no output)', *git[:2]], reviewer)
+    assert action == 'continue' and 'Missing newline' in feedback
+    assert 'diff --git a/value.txt' in seen_prompts[0][1]['content']
+    assert 'Set value to after' in seen_prompts[0][1]['content']
+    (action, text), seen = finish(turn, 'Fixed.', ['(no output)', *git[2:]], reviewer)
+    assert action == 'accept' and 'Independent review: approved.' in text
+    assert any(kind == 'model_usage' and data.get('status') == 'completed' for kind, data in seen)
+
+
+def test_review_outage_does_not_block_a_passing_task():
+    turn = LedgerTurn()
+    turn.call('Ledger', {**PLAN, 'size': 'large'})
+
+    async def down(_messages):
+        return ModelResult('failed', error_code='provider_error')
+
+    (action, text), _ = finish(turn, 'Done.', ['(no output)'], down)
+    assert action == 'accept' and 'Independent review did not run (provider_error).' in text
+
+
+def test_a_runtime_without_shell_blocks_honestly():
+    turn = LedgerTurn()
+    turn.call('Ledger', PLAN)
+    (action, result), _ = finish(turn, 'Done.', ["Error: tool 'Bash' is not permitted in this session."])
+    assert action == 'stop' and result.error_code == 'LEDGER_CHECKS_UNAVAILABLE'
+
+
+def test_a_slow_check_counts_as_failing_not_as_a_failed_task():
+    turn = LedgerTurn()
+    turn.call('Ledger', PLAN)
+    (action, feedback), _ = finish(turn, 'Done.', [ModelResult('timed_out', error_code='tool_timed_out')])
+    assert action == 'continue' and 'did not finish in time' in feedback
+    (action, result), _ = finish(turn, 'Done.', [ModelResult('interrupted', error_code='remote_outcome_unknown')])
+    assert action == 'stop' and result.error_code == 'remote_outcome_unknown'

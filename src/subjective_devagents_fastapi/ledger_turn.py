@@ -1,0 +1,358 @@
+"""Turn hooks for the ledger_v1 scheduler: plan, build, then checks the runtime runs itself.
+
+One agent does the whole task in one turn and keeps its full context (only one agent
+writes). Before its first change it records a task ledger: the goal, the acceptance
+criteria (each a shell command that proves it, or a check left to the person), the plan
+and the size. When the agent says it is finished, the runtime runs every criterion
+command itself. Failures go back to the same agent with their output. When the number of
+passing criteria stops growing, the agent must re-plan once; if it stalls again the task
+is blocked. A large task that passes all its checks also gets one independent, read-only
+review by a fresh model call before it is accepted.
+
+The ApiAgent loop calls these hooks only when the scheduler's ExecutionPolicy carries
+turn_hooks, so no other scheduler is affected.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+
+LEDGER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "Ledger",
+        "description": (
+            "Record or read this task's ledger. action=plan (before your first change): goal, "
+            "criteria, steps, size. Each criterion has an id, a text and a check: a shell command "
+            "that exits 0 only when the criterion is met, or null when only the person can check it. "
+            "action=replan: same fields plus reason, when the current approach is not working. "
+            "action=show: the ledger and the latest check results."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["plan", "replan", "show"]},
+                "goal": {"type": "string"},
+                "criteria": {"type": "array", "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "text": {"type": "string"},
+                    "check": {"type": ["string", "null"]}}, "required": ["id", "text"]}},
+                "steps": {"type": "array", "items": {"type": "string"}},
+                "size": {"type": "string", "enum": ["small", "large"]},
+                "reason": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+SYSTEM = (
+    "Task ledger (Plan, Build, Verify): if the request is only a question, answer it. Before you "
+    "change anything, call Ledger with action=plan. Write acceptance criteria that prove the "
+    "request is done, each with a check command that exits 0 only when it holds (run from the "
+    "workspace; prefer the project's own tests, builds or a precise assertion). Use check null "
+    "only for what a person must look at. size=large when the change spans several files or "
+    "components. Then do the work. When you finish, the runtime runs every check itself and "
+    "returns any failure to you; your own claims do not count as verification."
+)
+
+MAX_CRITERIA = 12
+MAX_ATTEMPTS = 8
+STALL_LIMIT = 2
+MAX_REPLANS = 1
+MAX_REVIEWS = 2
+CHECK_SECONDS = 600.0
+OUTPUT_TAIL = 3000
+DIFF_LIMIT = 60000
+_ID = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+# A check that cannot fail proves nothing.
+_TRIVIAL = re.compile(r"^\s*(?:true|:|exit\s+0|echo(?:\s.*)?|printf(?:\s.*)?)\s*;?\s*$", re.S)
+
+
+def _tail(text: str, limit: int = OUTPUT_TAIL) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else "[...]\n" + text[-limit:]
+
+
+@dataclass
+class Ledger:
+    goal: str
+    criteria: list[dict]
+    steps: list[str]
+    size: str
+
+
+@dataclass
+class LedgerTurn:
+    """Per-turn state. A new instance is made for every agent turn."""
+
+    workspace: str = ""
+    ledger: Ledger | None = None
+    original: list[dict] | None = None
+    replans: list[str] = field(default_factory=list)
+    attempts: int = 0
+    best: int = -1
+    stalls: int = 0
+    reviews: int = 0
+    wrote: bool = False
+    written: set[str] = field(default_factory=set)
+    last: dict[str, tuple[bool, str]] = field(default_factory=dict)
+    review_note: str = ""
+
+    # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
+
+    def tools(self) -> dict:
+        return {"Ledger": LEDGER_TOOL}
+
+    def system(self) -> str:
+        return SYSTEM
+
+    def handles(self, name: str) -> bool:
+        return name == "Ledger"
+
+    def call(self, name: str, arguments: dict) -> str:
+        action = arguments.get("action")
+        if action == "show":
+            return self._show()
+        if action not in {"plan", "replan"}:
+            return "Error: LEDGER_INVALID: action must be plan, replan or show."
+        if action == "plan" and self.ledger:
+            return "Error: LEDGER_EXISTS: the plan is recorded; use action=replan with a reason to change it."
+        if action == "replan":
+            if not self.ledger:
+                return "Error: LEDGER_INVALID: record the plan with action=plan first."
+            if len(self.replans) >= MAX_REPLANS:
+                return "Error: LEDGER_REPLAN_LIMIT: the plan was already revised once."
+            reason = str(arguments.get("reason") or "").strip()
+            if not reason:
+                return "Error: LEDGER_INVALID: replan needs a reason."
+        try:
+            ledger = self._parse(arguments)
+        except ValueError as error:
+            return f"Error: LEDGER_INVALID: {error}"
+        if action == "replan":
+            self.replans.append(str(arguments.get("reason")).strip()[:500])
+            self.stalls, self.best = 0, -1
+        else:
+            self.original = [dict(item) for item in ledger.criteria]
+        self.ledger = ledger
+        checks = sum(1 for item in ledger.criteria if item["check"])
+        return (f"Ledger recorded: {len(ledger.criteria)} criteria, {checks} checked by the runtime, "
+                f"size {ledger.size}. Do the work now; the runtime runs the checks when you finish.")
+
+    def before_tool(self, name: str, arguments: dict) -> str | None:
+        if name in {"Write", "Edit"}:
+            writes = True
+            path = str(arguments.get("file_path") or "")
+            if path:
+                self.written.add(path)
+        elif name == "Bash":
+            from .channel_coordination import shell_effect
+            from .runtime_profiles import is_verification_command
+            command = str(arguments.get("command") or "")
+            writes = shell_effect(command) != "READ_ONLY" and not is_verification_command(command)
+        else:
+            writes = False
+        if writes and not self.ledger:
+            return ("Error: LEDGER_PLAN_REQUIRED: call Ledger with action=plan (goal, criteria with "
+                    "check commands, steps, size) before changing anything.")
+        self.wrote = self.wrote or writes
+        return None
+
+    async def finish(self, text: str, run, ask, emit, model: str = ""):
+        """Decide what the agent's final answer means.
+
+        Returns ("accept", text), ("continue", feedback for the agent) or ("stop", ModelResult).
+        run(command, seconds) runs a command through the same guarded Bash path as the agent;
+        ask(messages) is one model call without tools.
+        """
+        from .language_models.contracts import ModelResult
+
+        if not self.ledger:
+            if not self.wrote:
+                return "accept", text
+            return "continue", ("You changed files without a ledger. Call Ledger with action=plan "
+                                "describing what you changed and how to check it, then finish again.")
+        self.attempts += 1
+        results: dict[str, tuple[bool, str]] = {}
+        for item in self.ledger.criteria:
+            if not item["check"]:
+                continue
+            output = run(item["check"], CHECK_SECONDS)
+            if isinstance(output, ModelResult) and output.error_code == "tool_timed_out":
+                output = "Error: the check did not finish in time."
+            if isinstance(output, ModelResult):
+                return "stop", output
+            output = str(output)
+            if output.startswith("Error: tool 'Bash' is not permitted"):
+                return "stop", ModelResult("blocked", self._report(text, results, "BLOCKED: this runtime cannot "
+                                           "run the ledger checks (no shell)."), error_code="LEDGER_CHECKS_UNAVAILABLE")
+            results[item["id"]] = (not output.startswith("Error:") and "[exit code " not in output, output)
+        self.last = results
+        passed = sum(1 for ok, _ in results.values() if ok)
+        failing = [key for key, (ok, _) in results.items() if not ok]
+        emit("activity", {"text": f"Ledger: {passed} of {len(results)} checks passed (attempt {self.attempts})"})
+        if not failing:
+            if self.ledger.size == "large":
+                verdict = await self._review(text, run, ask, emit, model)
+                if verdict is not None:
+                    if self.reviews >= MAX_REVIEWS:
+                        return "stop", ModelResult("blocked", self._report(
+                            text, results, "BLOCKED: the independent review still asks for changes:\n" + verdict),
+                            error_code="LEDGER_REVIEW_REJECTED")
+                    return "continue", ("All checks pass, but the independent review asks for changes. "
+                                        "Address them, then finish again:\n" + verdict)
+            return "accept", self._report(text, results, None)
+        if self.attempts >= MAX_ATTEMPTS:
+            return "stop", ModelResult("blocked", self._report(text, results, f"BLOCKED: checks still fail after "
+                                       f"{self.attempts} attempts."), error_code="LEDGER_ATTEMPTS_EXHAUSTED")
+        if passed > self.best:
+            self.best, self.stalls = passed, 0
+        else:
+            self.stalls += 1
+        details = "\n\n".join(f"Criterion {key} failed: `{self._check(key)}`\n{_tail(results[key][1])}"
+                              for key in failing)
+        if self.stalls >= STALL_LIMIT:
+            if len(self.replans) >= MAX_REPLANS:
+                return "stop", ModelResult("blocked", self._report(text, results, "BLOCKED: no progress after "
+                                           "re-planning."), error_code="LEDGER_STALLED")
+            return "continue", (f"No progress in {self.stalls} attempts: the same checks keep failing. "
+                                "Step back, call Ledger with action=replan and a reason, try a different "
+                                "approach, then finish again.\n\n" + details)
+        return "continue", (f"The runtime ran your checks: {passed} of {len(results)} pass. Fix the failures, "
+                            "then finish again.\n\n" + details)
+
+    async def _review(self, text, run, ask, emit, model):
+        """One fresh, read-only model call. None means approved (or review unavailable)."""
+        from .language_models.contracts import ModelResult
+
+        self.reviews += 1
+        diff = self._diff(run)
+        criteria = "\n".join(f"- {item['id']}: {item['text']}" for item in self.ledger.criteria)
+        messages = [
+            {"role": "system", "content": (
+                "You are an independent code reviewer. You cannot change files. Judge whether the change "
+                "meets the goal and criteria and is correct, safe and complete. Reply APPROVE on the first "
+                "line, or CHANGES on the first line followed by a short numbered list of concrete problems.")},
+            {"role": "user", "content": (
+                f"Goal: {self.ledger.goal}\nCriteria:\n{criteria}\n\nAll criterion checks pass.\n\n"
+                f"Author's summary:\n{_tail(text, 4000)}\n\nDiff:\n{diff or '(no Git diff found)'}")},
+        ]
+        usage_id = str(uuid.uuid4())
+        emit("model_usage", {"id": usage_id, "model": model, "status": "running"})
+        outcome = await ask(messages)
+        if isinstance(outcome, ModelResult):
+            emit("model_usage", {"id": usage_id, "model": model, "status": outcome.error_code or outcome.status})
+            self.review_note = f"Independent review did not run ({outcome.error_code or outcome.status})."
+            emit("activity", {"text": "Ledger: " + self.review_note})
+            return None
+        message, _finish, usage = outcome
+        emit("model_usage", {"id": usage_id, "status": "completed", **(usage or {})})
+        verdict = str(message.get("content") or "").strip()
+        first = verdict.splitlines()[0].strip().upper() if verdict else ""
+        if first.startswith("APPROVE"):
+            self.review_note = "Independent review: approved."
+            emit("activity", {"text": "Ledger: independent review approved"})
+            return None
+        emit("activity", {"text": "Ledger: independent review asked for changes"})
+        return verdict or "The reviewer gave no verdict."
+
+    def _diff(self, run) -> str:
+        from .language_models.contracts import ModelResult
+
+        roots, seen, parts = [], set(), []
+        folders = dict.fromkeys([path.rsplit("/", 1)[0] or "." for path in sorted(self.written)]
+                                + ([self.workspace] if self.workspace else []))
+        for folder in folders:
+            top = run(f"git -C {_quote(folder)} rev-parse --show-toplevel", 30.0)
+            if isinstance(top, ModelResult) or top.startswith("Error:") or "[exit code " in top:
+                continue
+            top = top.strip().splitlines()[0] if top.strip() else ""
+            if top and top not in seen:
+                seen.add(top)
+                roots.append(top)
+        for top in roots:
+            output = run(f"git -C {_quote(top)} diff HEAD", 60.0)
+            if not isinstance(output, ModelResult) and not output.startswith("Error:"):
+                parts.append(f"# {top}\n{output}")
+        return "\n".join(parts)[:DIFF_LIMIT]
+
+    def _check(self, key: str) -> str:
+        return next((item["check"] for item in self.ledger.criteria if item["id"] == key), "")
+
+    def _show(self) -> str:
+        if not self.ledger:
+            return "No ledger recorded yet."
+        return json.dumps({"goal": self.ledger.goal, "criteria": self.ledger.criteria, "steps": self.ledger.steps,
+                           "size": self.ledger.size, "attempts": self.attempts, "replans": self.replans,
+                           "last_results": {key: ok for key, (ok, _) in self.last.items()}}, indent=1)
+
+    def _report(self, text: str, results: dict, headline: str | None) -> str:
+        lines = ["", "Ledger (Plan, Build, Verify), checked by the runtime:"]
+        for item in self.ledger.criteria:
+            if not item["check"]:
+                lines.append(f"- [for you to check] {item['id']}: {item['text']}")
+            elif item["id"] in results:
+                ok, output = results[item["id"]]
+                lines.append(f"- [{'pass' if ok else 'FAIL'}] {item['id']}: {item['text']} (`{item['check']}`)")
+                if not ok:
+                    lines.append("  " + _tail(output, 600).replace("\n", "\n  "))
+            else:
+                lines.append(f"- [not run] {item['id']}: {item['text']}")
+        if self.replans:
+            lines.append("Re-planned: " + "; ".join(self.replans))
+        before = {(item["id"], item["text"], item["check"]) for item in self.original or []}
+        after = {(item["id"], item["text"], item["check"]) for item in self.ledger.criteria}
+        if self.original is not None and before != after:
+            lines.append("Criteria changed during the task. Originally: " + "; ".join(
+                f"{key}: {label}" + (f" (`{check}`)" if check else "") for key, label, check in sorted(before, key=str)))
+        note = getattr(self, "review_note", "")
+        if note:
+            lines.append(note)
+        report = "\n".join(lines)
+        return f"{headline}\n\n{text}\n{report}" if headline else f"{text}\n{report}"
+
+    @staticmethod
+    def _parse(arguments: dict) -> Ledger:
+        goal = str(arguments.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("goal is required")
+        raw = arguments.get("criteria")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("at least one criterion is required")
+        if len(raw) > MAX_CRITERIA:
+            raise ValueError(f"at most {MAX_CRITERIA} criteria")
+        criteria, ids = [], set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                raise ValueError("each criterion is an object with id, text and check")
+            key = str(entry.get("id") or "").strip()
+            label = str(entry.get("text") or "").strip()
+            check = entry.get("check")
+            check = str(check).strip() if isinstance(check, str) and check.strip() else None
+            if not _ID.match(key) or key in ids:
+                raise ValueError(f"criterion id {key!r} must be unique letters, digits, dot, dash or underscore")
+            if not label:
+                raise ValueError(f"criterion {key} needs a text")
+            if check and (len(check) > 1000 or _TRIVIAL.match(check)):
+                raise ValueError(f"criterion {key}: the check must be a real command that can fail")
+            ids.add(key)
+            criteria.append({"id": key, "text": label[:500], "check": check})
+        steps = arguments.get("steps") or []
+        if not isinstance(steps, list):
+            raise ValueError("steps must be a list")
+        size = arguments.get("size") or "small"
+        if size not in {"small", "large"}:
+            raise ValueError("size must be small or large")
+        return Ledger(goal[:2000], criteria, [str(step)[:500] for step in steps[:30]], size)
+
+
+def _quote(path: str) -> str:
+    import shlex
+    return shlex.quote(path)
+
+
+def ledger_turn_hooks(identity) -> LedgerTurn:
+    """The factory the ledger_v1 ExecutionPolicy names: fresh state for every turn."""
+    return LedgerTurn(workspace=str(getattr(identity, "workspace", "") or ""))

@@ -96,6 +96,9 @@ class ExecutionPolicy:
     parse_legacy_reply: bool = True
     prompt_suffix: str = ''
     direct_prompt: bool = False
+    # Optional per-turn hooks factory (identity -> hooks object) that the agent loop consults;
+    # None for every scheduler that does not supply one, so their turns run unchanged.
+    turn_hooks: object = None
 
 
 class SchedulerError(ValueError):

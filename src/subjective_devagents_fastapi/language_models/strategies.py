@@ -1229,6 +1229,11 @@ class ApiAgent(ModelStrategy):
             from .. import vault_context
             if vault_context.available(coordination):
                 tools.update(vault_context.VAULT_TOOLS)
+        # A scheduler may supply per-turn hooks (ledger_v1). None for every other scheduler.
+        hooks_factory = getattr(policy, "turn_hooks", None) if policy else None
+        hooks = hooks_factory(identity) if hooks_factory and coordination and not editor_request else None
+        if hooks:
+            tools.update(hooks.tools())
         emit("runtime", {
             "identity_id": identity.id,
             "strategy": identity.strategy,
@@ -1262,6 +1267,8 @@ class ApiAgent(ModelStrategy):
                 "Call Coordination acquire only when a tool result says LEASE_CONFLICT or LEASE_SCOPE_MISMATCH. "
                 "A search that does not edit or run a check ends the turn."
             )
+        if hooks:
+            messages[0]["content"] += "\n" + hooks.system()
         messages += [{"role": m.role, "content": m.content} for m in request.history]
         if request.attachments:
             content = [{"type": "text", "text": request.prompt}] + [agent_image_block(a) for a in request.attachments]
@@ -1462,6 +1469,26 @@ class ApiAgent(ModelStrategy):
                     return ModelResult("blocked", "[COORDINATION] CLASSIFIED_DECISION_REQUIRED: use AskUser with decision ID/category, or record internal discovery.")
                 if finish_reason != "stop" or not isinstance(text, str) or not text.strip():
                     return ModelResult("failed", error_code="incomplete_provider_output")
+                if hooks:
+                    def run_check(command, seconds):
+                        call = {"id": "hook-" + uuid.uuid4().hex[:12], "type": "function",
+                                "function": {"name": "Bash", "arguments": json.dumps({"command": command})}}
+                        limit = max(1.0, min(seconds, deadline - time.monotonic()))
+                        return self._dispatch(call, tools, identity, transport, cancelled, limit, tool_event,
+                                              edited, coordination)
+
+                    async def ask_model(review):
+                        return await self._call(identity, token, review, {},
+                                                max(0.01, deadline - time.monotonic()), cancelled)
+
+                    verdict, value = await hooks.finish(text, run_check, ask_model, emit, identity.model)
+                    if verdict == "stop":
+                        return value
+                    if verdict == "continue":
+                        emit("activity", {"text": "Returned to the agent: " + short(value.split("\n", 1)[0], 200)})
+                        messages.append({"role": "user", "content": value})
+                        continue
+                    text = value
                 if snapshot:
                     budget = min(60.0, max(5.0, deadline - time.monotonic()))
                     for diff in bash_file_diffs(snapshot, identity, transport, cancelled, budget, edited):
@@ -1483,6 +1510,23 @@ class ApiAgent(ModelStrategy):
                 if remaining <= 0:
                     return scoping_limit() if scoping else ModelResult("timed_out", error_code="timed_out")
                 name = (call.get("function") or {}).get("name") or ""
+                if hooks:
+                    try:
+                        hook_arguments = json.loads((call.get("function") or {}).get("arguments") or "{}")
+                    except ValueError:
+                        hook_arguments = None
+                    hook_arguments = hook_arguments if isinstance(hook_arguments, dict) else {}
+                    if hooks.handles(name):
+                        emit("tool_call", {"tool_call_id": str(call.get("id") or ""), "name": name,
+                                           "detail": str(hook_arguments.get("action") or "")})
+                        hook_result = hooks.call(name, hook_arguments)
+                        emit("tool_result", {"tool_call_id": str(call.get("id") or ""), "name": name,
+                                             "ok": not hook_result.startswith("Error:")})
+                    else:
+                        hook_result = hooks.before_tool(name, hook_arguments)
+                    if hook_result is not None:
+                        messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": hook_result})
+                        continue
                 signature = _read_signature(call) if scoping else None
                 if signature and signature in seen_reads:
                     seen_reads[signature] += 1

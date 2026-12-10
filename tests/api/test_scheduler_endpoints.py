@@ -22,7 +22,7 @@ def test_scheduler_catalog_requires_service_token_and_reports_default(owner_clie
     response = owner_client.post(path, params={"repository_available": True}, headers=scheduler_headers)
     assert response.status_code == 200
     rows = response.json()["schedulers"]
-    assert {row["id"] for row in rows} == {"legacy_multi_agent", "single_owner", "simple_v1"}
+    assert {row["id"] for row in rows} == {"legacy_multi_agent", "single_owner", "simple_v1", "ledger_v1"}
     assert [row["id"] for row in rows if row["is_default"]] == ["legacy_multi_agent"]
 
 

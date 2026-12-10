@@ -1,0 +1,37 @@
+"""ledger_v1: Plan, Build, Verify.
+
+One agent owns the whole task (one writer, full context). It records a task ledger before
+its first change; the runtime, not the agent, runs the acceptance checks when the agent
+finishes, sends failures back to the same agent, forces one re-plan when progress stalls,
+and gives large changes one independent read-only review. Built on these findings:
+
+- Cemri et al., "Why Do Multi-Agent LLM Systems Fail?" (MAST, arXiv 2503.13657): most
+  failures are design, inter-agent misalignment and missing verification.
+- Fourney et al., Magentic-One (arXiv 2411.04468): task ledger, progress ledger, re-plan
+  when stalled.
+- Xia et al., Agentless (arXiv 2407.01489): fixed localize, repair, validate pipeline.
+- Khatua et al., CooperBench (arXiv 2601.13295) and Jwalapuram et al., The Illusion of
+  Multi-Agent Advantage (arXiv 2606.13003): several writers lose to one.
+
+Agent choice and outcome mapping are the same as simple_v1, so it inherits them.
+"""
+from .models import ExecutionPolicy, SchedulerMetadata
+from .simple_v1 import SimpleV1
+
+
+def _turn_hooks(identity):
+    from ..ledger_turn import ledger_turn_hooks
+    return ledger_turn_hooks(identity)
+
+
+class LedgerV1(SimpleV1):
+    metadata = SchedulerMetadata(
+        'ledger_v1', '1.0.0', 'Plan, Build, Verify',
+        'One agent plans acceptance checks, builds, and the runtime runs the checks itself; '
+        'failures go back to the agent, stalls force a re-plan, large changes get an independent review.',
+    )
+    execution_policy = ExecutionPolicy(
+        guard_coder_scoping=False, auto_acquire_write=True, fixed_deadline=True,
+        publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True,
+        turn_hooks=_turn_hooks,
+    )
