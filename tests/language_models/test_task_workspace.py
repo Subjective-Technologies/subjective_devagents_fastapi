@@ -180,3 +180,68 @@ def test_new_task_branch_starts_from_published_main(base, tmp_path):
     folder = task_workspace.create(base, 'taggy-8-abc')
     task_workspace.materialize(folder, 'services/svc')
     assert not (folder / 'services' / 'svc' / 'local.txt').exists()
+
+
+def _uninitialized_submodule(tmp_path):
+    """A parent whose submodule (SSH URL on github.com) was never checked out in the shared checkout."""
+    remote = tmp_path / 'site.git'
+    source = tmp_path / 'site-src'
+    init(source)
+    (source / 'index.html').write_text('site\n')
+    git(source, 'add', '.')
+    git(source, 'commit', '-qm', 'site')
+    subprocess.run(['git', 'clone', '-q', '--bare', str(source), str(remote)], check=True)
+    root = tmp_path / 'subjective'
+    init(root)
+    (root / '.gitignore').write_text('.worktrees/\n')
+    url = 'git@github.com:Example/Site.git'
+    # The path is a submodule of the parent; the shared checkout never cloned it.
+    sha = git(source, 'rev-parse', 'HEAD')
+    (root / '.gitmodules').write_text(f'[submodule "websites/site"]\n\tpath = websites/site\n\turl = {url}\n')
+    git(root, 'update-index', '--add', '--cacheinfo', f'160000,{sha},websites/site')
+    git(root, 'add', '.gitignore', '.gitmodules')
+    git(root, 'commit', '-qm', 'parent')
+    assert not (root / 'websites' / 'site').exists()
+    # What the vault token configuration does for github.com, pointed at the local remote.
+    env = {'GIT_CONFIG_COUNT': '2',
+           'GIT_CONFIG_KEY_0': f'url.{remote}.insteadOf', 'GIT_CONFIG_VALUE_0': url,
+           'GIT_CONFIG_KEY_1': 'protocol.file.allow', 'GIT_CONFIG_VALUE_1': 'always'}
+    return root, sha, env
+
+
+def test_materialize_checks_out_a_submodule_the_shared_checkout_never_cloned(tmp_path):
+    root, sha, env = _uninitialized_submodule(tmp_path)
+    folder = task_workspace.create(root, 'taggy-3573-abc')
+    asked = []
+
+    def git_env():
+        asked.append(1)
+        return env
+
+    assert task_workspace.materialize(folder, 'README.md', git_env) == []
+    assert asked == []   # no clone needed, no credential read
+    created = task_workspace.materialize(folder, 'websites/site/index.html', git_env)
+    tree = folder / 'websites' / 'site'
+    assert created == [str(tree)] and asked == [1]
+    assert (tree / 'index.html').read_text() == 'site\n'
+    assert git(tree, 'branch', '--show-current') == 'task/taggy-3573-abc'
+    # The shared checkout now has it at the pinned commit; no token lands in any Git config.
+    assert git(root / 'websites' / 'site', 'rev-parse', 'HEAD') == sha
+    assert git(root / 'websites' / 'site', 'remote', 'get-url', 'origin') == 'git@github.com:Example/Site.git'
+    assert 'extraheader' not in git(root, 'config', '--list', '--show-origin').lower()
+    # A second task reuses the checkout and never asks again.
+    other = task_workspace.create(root, 'taggy-3573-def')
+    assert task_workspace.materialize(other, 'websites/site', git_env) == [str(other / 'websites' / 'site')]
+    assert asked == [1]
+
+
+def test_materialize_names_the_missing_token_when_a_submodule_cannot_be_cloned(tmp_path):
+    root, _, _ = _uninitialized_submodule(tmp_path)
+    folder = task_workspace.create(root, 'taggy-3573-ghi')
+    with pytest.raises(task_workspace.ModelError) as error:
+        task_workspace.materialize(folder, 'websites/site/index.html',
+                                   lambda: None)
+    assert error.value.code == 'task_workspace_failed' and 'GITHUB_TOKEN' in str(error.value)
+    # An empty folder that is not a submodule is just a folder.
+    (root / 'empty').mkdir()
+    assert task_workspace.materialize(folder, 'empty/x', lambda: pytest.fail('no clone')) == []

@@ -207,6 +207,20 @@ def test_push_environment_sends_the_token_to_github_only(dispatch, tmp_path):
         vault_context.push_environment(dispatch, 'GITHUB_TOKEN')
 
 
+def test_clone_environment_uses_github_token_only_for_an_authorized_dispatch(dispatch):
+    assert vault_context.clone_environment(dispatch) is None          # vault has no GITHUB_TOKEN
+    _create('GITHUB_TOKEN_DASHBOARD')
+    assert vault_context.clone_environment(dispatch) is None          # only that exact name is used
+    _create()
+    env = vault_context.clone_environment(dispatch)
+    assert env['GIT_CONFIG_KEY_2'] == 'http.https://github.com/.extraHeader'
+    assert env == vault_context.push_environment(dispatch, 'GITHUB_TOKEN')
+    dispatch.delegation = {'owner_id': 'plain-member'}
+    assert vault_context.clone_environment(dispatch) is None
+    dispatch.delegation = None
+    assert vault_context.clone_environment(dispatch) is None
+
+
 def test_agent_push_runs_through_the_push_guards_with_the_vault_config(repo, monkeypatch):  # noqa: F811
     """The tool is the literal push, checked like any push; only its Git config is added."""
     _create()

@@ -50,12 +50,13 @@ def branch_for(folder: Path) -> str:
     return 'task/' + Path(folder).name
 
 
-def _git(cwd, *args, timeout=120):
+def _git(cwd, *args, timeout=120, env=None):
     result = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(cwd), *args], capture_output=True,
                             text=True, timeout=timeout,
                             env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': os.environ.get('HOME', '/tmp'),
                                  'GIT_TERMINAL_PROMPT': '0',
-                                 **{k: os.environ[k] for k in ('SSH_AUTH_SOCK', 'GIT_SSH_COMMAND') if os.environ.get(k)}})
+                                 **{k: os.environ[k] for k in ('SSH_AUTH_SOCK', 'GIT_SSH_COMMAND') if os.environ.get(k)},
+                                 **(env or {})})
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
@@ -110,22 +111,62 @@ def task_root(workspace: str | Path) -> tuple[Path, Path] | None:
     return folder.parent.parent, folder
 
 
-def _nested_repositories(base: Path, relative: Path) -> list[Path]:
-    """Nested repositories of the base along `relative`, outermost first."""
-    found, probe = [], base
+def _recorded_kind(owner: Path, path: Path) -> str:
+    """What the commit checked out in `owner` records at `path`: 'commit' (a submodule), 'tree', or ''."""
+    code, entry, _ = _git(owner, 'ls-tree', 'HEAD', '--', str(path.relative_to(owner)), timeout=10)
+    fields = entry.split(None, 2) if code == 0 else []
+    return fields[1] if len(fields) >= 2 and fields[1] in {'commit', 'tree'} else ''
+
+
+def _init_submodule(owner: Path, path: Path, git_env) -> None:
+    """Check out a submodule the shared checkout never initialized (TAGGY-3573).
+
+    The clone needs the company's GitHub token when the repository is private:
+    `git_env()` returns the Git configuration that carries it, for this command only,
+    so the token is never written into any Git config or remote URL."""
+    relative = str(path.relative_to(owner))
+    env = git_env() if git_env else None
+    with _repo_lock(owner):
+        if (path / '.git').exists():
+            return
+        code, _, error = _git(owner, 'submodule', 'update', '--init', '--', relative, timeout=900, env=env)
+    if code:
+        hint = '' if env else (' No company GitHub token was used: add GITHUB_TOKEN (read access is enough) '
+                               'on the Key Vault page.')
+        raise ModelError('task_workspace_failed',
+                         f'Could not check out submodule {relative} in {owner}: {error[-300:]}{hint}')
+
+
+def _nested_repositories(base: Path, relative: Path, git_env=None) -> list[Path]:
+    """Nested repositories of the base along `relative`, outermost first.
+
+    A submodule the base never checked out (missing or empty folder) is checked out
+    first, so a task can work in it."""
+    found, probe, owner = [], base, base
     for part in relative.parts:
         probe = probe / part
         if part == FOLDER and probe.parent == base:
             return []
-        if (probe / '.git').exists():
-            found.append(probe.relative_to(base))
-        elif not probe.is_dir():
-            break
+        if not (probe / '.git').exists():
+            if probe.is_dir() and any(probe.iterdir()):
+                continue
+            # Missing or empty: maybe a folder of the commit, maybe a submodule never checked out.
+            kind = _recorded_kind(owner, probe)
+            if kind != 'commit':
+                if kind == 'tree' or probe.is_dir():
+                    continue
+                break
+            _init_submodule(owner, probe, git_env)
+        found.append(probe.relative_to(base))
+        owner = probe
     return found
 
 
-def materialize(workspace: str | Path, target: str | Path) -> list[str]:
-    """Create, inside the task folder, the worktrees a path in it needs. Returns new ones."""
+def materialize(workspace: str | Path, target: str | Path, git_env=None) -> list[str]:
+    """Create, inside the task folder, the worktrees a path in it needs. Returns new ones.
+
+    `git_env`, when given, is called only if a submodule has to be cloned first; it
+    returns extra Git environment (the company GitHub token) or None."""
     roots = task_root(workspace)
     if roots is None:
         return []
@@ -135,7 +176,7 @@ def materialize(workspace: str | Path, target: str | Path) -> list[str]:
     except ValueError:
         return []
     created = []
-    for nested in _nested_repositories(base, relative):
+    for nested in _nested_repositories(base, relative, git_env):
         location = folder / nested
         if (location / '.git').exists():
             continue

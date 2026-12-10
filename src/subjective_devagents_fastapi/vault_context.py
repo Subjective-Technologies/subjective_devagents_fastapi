@@ -127,6 +127,25 @@ def push_environment(coordination, credential):
     }
 
 
+CLONE_CREDENTIAL = 'GITHUB_TOKEN'
+
+
+def clone_environment(coordination):
+    """Git configuration with the company's GITHUB_TOKEN, for checking out a submodule.
+
+    None when this run cannot use the vault or the vault has no GITHUB_TOKEN; the
+    checkout is then tried without credentials and its error names the missing token."""
+    if not available(coordination):
+        return None
+    try:
+        _authorize(coordination)
+        if CLONE_CREDENTIAL not in company_key_vault.runtime_names():
+            return None
+        return push_environment(coordination, CLONE_CREDENTIAL)
+    except (ModelError, company_key_vault.VaultError):
+        return None
+
+
 def run_tool(name, arguments, coordination):
     if name == 'ListCompanyCredentials':
         if arguments:

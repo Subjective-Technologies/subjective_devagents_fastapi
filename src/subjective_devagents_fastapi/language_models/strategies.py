@@ -1681,9 +1681,14 @@ class ApiAgent(ModelStrategy):
                 data = arguments.get("data") if isinstance(arguments.get("data"), dict) else {}
                 targets = ([str(data["repository"])] if name == "Coordination" and data.get("repository") else []) \
                     if name == "Coordination" else task_workspace.tool_targets(identity.workspace, name, arguments)
+                def clone_environment():
+                    # Only when a submodule must be cloned: the company GitHub token, never logged.
+                    from ..channel_coordination import ChannelSession as _Session
+                    from ..vault_context import clone_environment as _clone_environment
+                    return _clone_environment(coordination) if isinstance(coordination, _Session) else None
                 try:
                     for target in targets:
-                        for created in task_workspace.materialize(identity.workspace, target):
+                        for created in task_workspace.materialize(identity.workspace, target, clone_environment):
                             emit("activity", {"text": f"Created task worktree {created}"})
                 except ModelError as error:
                     return f"Error: {error.code}: {error}"
