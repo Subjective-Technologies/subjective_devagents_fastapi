@@ -229,15 +229,26 @@ class LedgerTurn:
 
         self.reviews += 1
         diff = self._diff(run)
-        criteria = "\n".join(f"- {item['id']}: {item['text']}" for item in self.ledger.criteria)
+        if not _has_changes(diff):
+            # Rejecting what it cannot see only blocks the task (2026-12-10, TAGGY-3573).
+            self.review_note = "Independent review did not run (no readable diff of the changes)."
+            emit("activity", {"text": "Ledger: " + self.review_note})
+            return None
+        criteria = "\n".join(
+            f"- {item['id']}: {item['text']}" + ("" if item["check"] else " (checked by the person, not here)")
+            for item in self.ledger.criteria)
         messages = [
             {"role": "system", "content": (
                 "You are an independent code reviewer. You cannot change files. Judge whether the change "
-                "meets the goal and criteria and is correct, safe and complete. Reply APPROVE on the first "
-                "line, or CHANGES on the first line followed by a short numbered list of concrete problems.")},
+                "meets the goal and criteria and is correct, safe and complete. The changes are uncommitted "
+                "on purpose: committing and publishing are not part of this step, so never ask for them. "
+                "Criteria marked as checked by the person are verified outside this review, so never ask "
+                "for them either, and do not ask for work outside this diff (other copies, branches or "
+                "environments). Reply APPROVE on the first line, or CHANGES on the first line followed by "
+                "a short numbered list of concrete problems in this diff.")},
             {"role": "user", "content": (
-                f"Goal: {self.ledger.goal}\nCriteria:\n{criteria}\n\nAll criterion checks pass.\n\n"
-                f"Author's summary:\n{_tail(text, 4000)}\n\nDiff:\n{diff or '(no Git diff found)'}")},
+                f"Goal: {self.ledger.goal}\nCriteria:\n{criteria}\n\nAll automated criterion checks pass.\n\n"
+                f"Author's summary:\n{_tail(text, 4000)}\n\nDiff:\n{diff}")},
         ]
         usage_id = str(uuid.uuid4())
         emit("model_usage", {"id": usage_id, "model": model, "status": "running"})
@@ -273,9 +284,18 @@ class LedgerTurn:
                 seen.add(top)
                 roots.append(top)
         for top in roots:
-            output = run(f"git -C {_quote(top)} diff HEAD", 60.0)
+            # --submodule=diff shows the edits inside a submodule (a website folder, say), where
+            # a plain diff only says "Subproject commit ...-dirty" and the reviewer sees nothing.
+            output = run(f"git -C {_quote(top)} diff HEAD --submodule=diff", 60.0)
             if not isinstance(output, ModelResult) and not output.startswith("Error:"):
                 parts.append(f"# {top}\n{output}")
+            created = run(f"cd {_quote(top)} && {{ git ls-files --others --exclude-standard; "
+                          "git submodule foreach --quiet --recursive "
+                          "'git ls-files --others --exclude-standard | sed \"s|^|$displaypath/|\"'; }"
+                          " | head -n 40 | while IFS= read -r f; do echo \"+++ new file: $f\"; head -c 3000 \"$f\"; echo; done",
+                          60.0)
+            if not isinstance(created, ModelResult) and created.strip() and not created.startswith("Error:"):
+                parts.append(f"# {top} (new, untracked files)\n{created}")
         return "\n".join(parts)[:DIFF_LIMIT]
 
     def _check(self, key: str) -> str:
@@ -351,6 +371,16 @@ class LedgerTurn:
 def _quote(path: str) -> str:
     import shlex
     return shlex.quote(path)
+
+
+def _has_changes(diff: str) -> bool:
+    """True when the diff shows file content, not only headers or a dirty submodule pointer."""
+    for line in diff.splitlines():
+        if line.startswith("+++ new file: "):
+            return True
+        if line[:1] in ("+", "-") and not line.startswith(("+++", "---")) and "Subproject commit" not in line:
+            return True
+    return False
 
 
 def ledger_turn_hooks(identity) -> LedgerTurn:

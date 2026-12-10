@@ -210,9 +210,40 @@ def test_attempts_are_bounded_even_with_progress():
     assert action == 'stop' and value.error_code == 'LEDGER_ATTEMPTS_EXHAUSTED'
 
 
-def test_large_change_gets_one_independent_review():
+def finish_with_git(turn, text, diff, ask, created=''):
+    """finish() where Git answers by command: the workspace root, its diff and its new files."""
+    commands = []
+
+    def run(command, _seconds):
+        commands.append(command)
+        if 'rev-parse --show-toplevel' in command:
+            return '/w'
+        if ' diff HEAD' in command:
+            return diff
+        if 'ls-files --others' in command:
+            return created
+        return '(no output)'
+
+    seen, emit = events()
+    return asyncio.run(turn.finish(text, run, ask, emit, 'model')), seen, commands
+
+
+SUBMODULE_DIFF = (
+    'Submodule site contains modified content\n'
+    'diff --git a/site/pages/playground.js b/site/pages/playground.js\n'
+    '--- a/site/pages/playground.js\n+++ b/site/pages/playground.js\n@@ -1 +1 @@\n-<Sidebar/>\n+<Form/>\n')
+POINTER_ONLY = ('diff --git a/site b/site\n--- a/site\n+++ b/site\n@@ -1 +1 @@\n'
+                '-Subproject commit 9a0ed6d\n+Subproject commit 9a0ed6d-dirty\n')
+
+
+def large_turn():
     turn = LedgerTurn(workspace='/w')
     turn.call('Ledger', {**PLAN, 'size': 'large'})
+    return turn
+
+
+def test_large_change_gets_one_independent_review():
+    turn = large_turn()
     turn.before_tool('Write', {'file_path': '/w/value.txt', 'content': 'after'})
     verdicts = iter(['CHANGES\n1. Missing newline', 'APPROVE'])
     seen_prompts = []
@@ -221,24 +252,71 @@ def test_large_change_gets_one_independent_review():
         seen_prompts.append(messages)
         return {'content': next(verdicts)}, 'stop', {'input_tokens': 10}
 
-    git = ['/w', 'diff --git a/value.txt b/value.txt', '/w', 'diff']
-    (action, feedback), _ = finish(turn, 'Done.', ['(no output)', *git[:2]], reviewer)
+    diff = 'diff --git a/value.txt b/value.txt\n-before\n+after\n'
+    (action, feedback), _, _ = finish_with_git(turn, 'Done.', diff, reviewer)
     assert action == 'continue' and 'Missing newline' in feedback
     assert 'diff --git a/value.txt' in seen_prompts[0][1]['content']
     assert 'Set value to after' in seen_prompts[0][1]['content']
-    (action, text), seen = finish(turn, 'Fixed.', ['(no output)', *git[2:]], reviewer)
+    (action, text), seen, _ = finish_with_git(turn, 'Fixed.', diff, reviewer)
     assert action == 'accept' and 'Independent review: approved.' in text
     assert any(kind == 'model_usage' and data.get('status') == 'completed' for kind, data in seen)
 
 
-def test_review_outage_does_not_block_a_passing_task():
-    turn = LedgerTurn()
-    turn.call('Ledger', {**PLAN, 'size': 'large'})
+def test_review_sees_edits_inside_a_submodule():
+    turn = large_turn()
+    prompts = []
 
+    async def reviewer(messages):
+        prompts.append(messages)
+        return {'content': 'APPROVE'}, 'stop', {}
+
+    (action, _text), _, commands = finish_with_git(turn, 'Done.', SUBMODULE_DIFF, reviewer)
+    assert action == 'accept'
+    assert any('--submodule=diff' in command for command in commands)
+    assert '+<Form/>' in prompts[0][1]['content']
+
+
+def test_review_is_told_what_it_must_not_ask_for():
+    turn = large_turn()
+    prompts = []
+
+    async def reviewer(messages):
+        prompts.append(messages)
+        return {'content': 'APPROVE'}, 'stop', {}
+
+    finish_with_git(turn, 'Done.', SUBMODULE_DIFF, reviewer)
+    system, user = prompts[0][0]['content'], prompts[0][1]['content']
+    assert 'never ask for them' in system and 'uncommitted on purpose' in system
+    # The criterion without a check is the person's, and the reviewer is told so.
+    assert 'looks: Reads well (checked by the person, not here)' in user
+
+
+def test_no_readable_diff_skips_the_review_instead_of_blocking():
+    async def no_model(_messages):
+        raise AssertionError('a review of nothing must not run')
+
+    for diff in ('', POINTER_ONLY):
+        (action, text), _, _ = finish_with_git(large_turn(), 'Done.', diff, no_model)
+        assert action == 'accept' and 'no readable diff of the changes' in text
+
+
+def test_new_untracked_files_count_as_reviewable_changes():
+    prompts = []
+
+    async def reviewer(messages):
+        prompts.append(messages)
+        return {'content': 'APPROVE'}, 'stop', {}
+
+    (action, _text), _, _ = finish_with_git(large_turn(), 'Done.', POINTER_ONLY, reviewer,
+                                            created='+++ new file: site/pages/form.js\nexport default 1\n')
+    assert action == 'accept' and 'site/pages/form.js' in prompts[0][1]['content']
+
+
+def test_review_outage_does_not_block_a_passing_task():
     async def down(_messages):
         return ModelResult('failed', error_code='provider_error')
 
-    (action, text), _ = finish(turn, 'Done.', ['(no output)'], down)
+    (action, text), _, _ = finish_with_git(large_turn(), 'Done.', SUBMODULE_DIFF, down)
     assert action == 'accept' and 'Independent review did not run (provider_error).' in text
 
 
