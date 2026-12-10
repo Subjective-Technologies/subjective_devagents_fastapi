@@ -9,7 +9,9 @@ from subjective_devagents_fastapi.ledger_turn import LedgerTurn
 from subjective_devagents_fastapi.schedulers import configured_registry
 from subjective_devagents_fastapi.schedulers.api import PlanRequest, catalog, plan
 from subjective_devagents_fastapi.schedulers.ledger_v1 import LedgerV1
-from subjective_devagents_fastapi.schedulers.models import Action, ExecutionOutcome, SchedulerPin, TaskRequest
+from subjective_devagents_fastapi.schedulers.models import (
+    Action, ExecutionOutcome, SchedulerError, SchedulerPin, TaskRequest,
+)
 from subjective_devagents_fastapi.schedulers.selector import select
 from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
 
@@ -43,6 +45,49 @@ def test_plan_endpoint_picks_the_addressed_agent_with_structured_outcomes(monkey
     pinned = json.loads(json.dumps(plan(PlanRequest(agents=['ai_a', 'ai_b'], active_agent='ai_a',
                                                     pinned=SchedulerPin('ledger_v1', '1.0.0')))))
     assert pinned['decision']['agents'] == ['ai_a']
+
+
+ROSTER = ('ai_release', 'ai_database', 'ai_coder', 'ai_git')
+
+
+def test_unaddressed_task_goes_to_the_coder_instead_of_being_refused():
+    request = TaskRequest(ROSTER, implementation_owners=('ai_database', 'ai_coder'), coder_agents=('ai_coder',),
+                          write_capable_agents=ROSTER, write_required=True)
+    assert LedgerV1().start(request).agents == ('ai_coder',)
+    # Direct LLM keeps asking for one addressed AI user.
+    with pytest.raises(SchedulerError) as refused:
+        SimpleV1().start(request)
+    assert refused.value.code == 'SCHEDULER_AGENT_SELECTION_REQUIRED'
+
+
+def test_unaddressed_task_without_a_coder_goes_to_an_implementation_owner():
+    request = TaskRequest(ROSTER, implementation_owners=('ai_database',), write_capable_agents=ROSTER,
+                          write_required=True)
+    assert LedgerV1().start(request).agents == ('ai_database',)
+    # A Coder without write access is passed over.
+    request = TaskRequest(ROSTER, implementation_owners=('ai_coder', 'ai_database'), coder_agents=('ai_coder',),
+                          write_capable_agents=('ai_database',), write_required=True)
+    assert LedgerV1().start(request).agents == ('ai_database',)
+
+
+@pytest.mark.parametrize('request_', [
+    TaskRequest(ROSTER),  # nobody can implement
+    TaskRequest(ROSTER, addressed=('ai_release', 'ai_git'), coder_agents=('ai_coder',),
+                implementation_owners=('ai_coder',)),  # two addressed: the person must pick one
+])
+def test_still_refuses_when_no_single_owner_follows(request_):
+    with pytest.raises(SchedulerError) as refused:
+        LedgerV1().start(request_)
+    assert refused.value.code == 'SCHEDULER_AGENT_SELECTION_REQUIRED'
+
+
+def test_plan_endpoint_uses_the_coder_sent_by_chat(monkeypatch):
+    monkeypatch.delenv('COLLABORATION_DISABLED_SCHEDULERS', raising=False)
+    monkeypatch.delenv('COLLABORATION_DEFAULT_DIRECT_AGENT', raising=False)
+    result = json.loads(json.dumps(plan(PlanRequest(
+        agents=list(ROSTER), implementation_owners=['ai_database', 'ai_coder'], coder_agents=['ai_coder', 'ai_other'],
+        write_capable_agents=list(ROSTER), write_required=True, preference='ledger_v1'))))
+    assert result['scheduler']['id'] == 'ledger_v1' and result['decision']['agents'] == ['ai_coder']
 
 
 @pytest.mark.parametrize('outcome, action', [

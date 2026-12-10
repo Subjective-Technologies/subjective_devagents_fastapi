@@ -36,6 +36,8 @@ class TaskRequest:
     active_agent: str | None = None
     default_agent: str | None = None
     unbound_agents: tuple[str, ...] = ()
+    # Agents bound to the Coder role (Chat sends them; older Chat versions send none).
+    coder_agents: tuple[str, ...] = ()
 
     def published_role_request(self) -> "TaskRequest":
         bound = tuple(agent for agent in self.agents if agent not in self.unbound_agents)

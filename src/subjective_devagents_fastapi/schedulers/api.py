@@ -32,6 +32,7 @@ class PlanRequest(BaseModel):
     repository_available: bool = False
     active_agent: Identifier | None = None
     unbound_agents: list[Identifier] = Field(default_factory=list, max_length=40)
+    coder_agents: list[Identifier] = Field(default_factory=list, max_length=40)
     pinned: SchedulerPin | None = None
     preference: Identifier | None = None
 
@@ -101,6 +102,7 @@ def plan(body: PlanRequest):
         repository_available=body.repository_available, active_agent=body.active_agent,
         default_agent=os.environ.get("COLLABORATION_DEFAULT_DIRECT_AGENT"),
         unbound_agents=tuple(agent for agent in body.unbound_agents if agent in agents),
+        coder_agents=tuple(agent for agent in body.coder_agents if agent in agents),
     )
     try:
         scheduler = select(configured_registry(), request, pinned=body.pinned, preference=body.preference)

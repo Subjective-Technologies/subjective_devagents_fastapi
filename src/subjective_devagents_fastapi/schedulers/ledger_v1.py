@@ -13,9 +13,11 @@ and gives large changes one independent read-only review. Built on these finding
 - Khatua et al., CooperBench (arXiv 2601.13295) and Jwalapuram et al., The Illusion of
   Multi-Agent Advantage (arXiv 2606.13003): several writers lose to one.
 
-Agent choice and outcome mapping are the same as simple_v1, so it inherits them.
+Outcome mapping is the same as simple_v1. Agent choice too, except that a message that
+addresses nobody in a channel of several AI users goes to the Coder (or, without one, to an
+implementation owner) instead of being refused: one owner does the whole task here.
 """
-from .models import ExecutionPolicy, SchedulerMetadata
+from .models import Action, ExecutionPolicy, SchedulerDecision, SchedulerError, SchedulerMetadata
 from .simple_v1 import SimpleV1
 
 
@@ -35,3 +37,16 @@ class LedgerV1(SimpleV1):
         publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True,
         turn_hooks=_turn_hooks,
     )
+
+    def start(self, request):
+        try:
+            return super().start(request)
+        except SchedulerError as error:
+            if error.code != 'SCHEDULER_AGENT_SELECTION_REQUIRED' or request.addressed:
+                raise
+        eligible = set(request.write_capable_agents if request.write_required else request.agents)
+        for agent in (*request.coder_agents, *request.implementation_owners):
+            if agent in eligible:
+                return SchedulerDecision(Action.DISPATCH_AGENT, (agent,))
+        raise SchedulerError('SCHEDULER_AGENT_SELECTION_REQUIRED',
+                             'Address one available AI user to start this task')
