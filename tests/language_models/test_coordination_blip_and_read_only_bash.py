@@ -221,6 +221,10 @@ def guarded(tmp_path):
     'curl -sS -X GET http://127.0.0.1:8317/health',
     'git log --format=%H | sort | uniq | wc -l',
     'awk "{print $1}" README.md',
+    # TAGGY-3557: searches through xargs were refused as possible writes, 19 times each.
+    'find . -iname "*.tsx" -o -iname "*.jsx" | grep -vi node_modules | xargs grep -liE "textarea" 2>/dev/null',
+    'find src -name "*.test.tsx" | xargs -I{} wc -l {} 2>/dev/null | sort -n | tail -20',
+    'find . -name "*.py" -exec grep -l coordination {} +',
 ])
 def test_read_only_bash_runs_without_a_write_lease(guarded, command):
     bound, calls, _ = guarded
@@ -263,6 +267,11 @@ def test_a_non_literal_or_escaping_cd_still_fails_closed(guarded, command):
     'sort -o sorted.txt README.md',
     'sed -i s/a/b/ README.md',
     'git commit -m wip',
+    'find . -name "*.orig" | xargs rm',
+    'find . -name "*.ts" -print0 | xargs -0 sed -i s/a/b/',
+    'find . -name "*.orig" -delete',
+    'find . -name "*.orig" -exec rm {} \\;',
+    'find . -name "*.js" -exec node {} \\;',
 ])
 def test_a_writing_command_is_not_mistaken_for_a_read(guarded, command):
     bound, _, _ = guarded

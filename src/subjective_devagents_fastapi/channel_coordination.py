@@ -311,6 +311,54 @@ def _curl_effect(args):
     return 'READ_ONLY'
 
 
+# xargs options that take a value as the next token (`-n 1`, `-I {}`), and find actions
+# that change files or run another command.
+_XARGS_VALUED = {'-n', '-I', '-L', '-P', '-d', '-s', '-E', '-e', '-a', '--arg-file', '--delimiter',
+                 '--max-args', '--max-lines', '--max-procs', '--max-chars', '--eof', '--replace'}
+_FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
+_FIND_WRITES = {'-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
+
+
+def _xargs_command(tokens):
+    """argv xargs runs, after its options. Empty: xargs runs echo."""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == '--':
+            return tokens[index + 1:]
+        if token in _XARGS_VALUED:
+            index += 2
+            continue
+        if token.startswith('-'):
+            index += 1
+            continue
+        return tokens[index:]
+    return []
+
+
+def _find_effect(tokens):
+    """find reads, unless it deletes, prints into a file, or -exec runs a command that writes."""
+    effect = 'READ_ONLY'
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _FIND_WRITES:
+            return 'WRITE'
+        if token in _FIND_EXEC:
+            end = index + 1
+            while end < len(tokens) and tokens[end] not in {';', '+'}:
+                end += 1
+            inner = _segment_effect(' '.join(shlex.quote(item) for item in tokens[index + 1:end]))
+            if inner == 'WRITE':
+                return 'WRITE'
+            if inner == 'UNKNOWN':
+                effect = 'UNKNOWN'
+            index = end + 1
+            continue
+        index += 1
+    return effect
+
+
 def _segment_effect(part):
     if _writes_by_redirect(part):
         return 'WRITE'
@@ -336,6 +384,16 @@ def _segment_effect(part):
         return _segment_effect(' '.join(shlex.quote(token) for token in tail))
     if base == 'printenv':
         return 'READ_ONLY'
+    # `find ... | xargs grep -l x` searches. xargs runs its command, so classify that
+    # command. Left UNKNOWN, every such search was refused LEDGER_PLAN_REQUIRED before a
+    # plan existed (TAGGY-3557, 2026-12-10: the same searches retried 19 times each).
+    if base == 'xargs':
+        tail = _xargs_command(tokens[1:])
+        if not tail:
+            return 'READ_ONLY'
+        return _segment_effect(' '.join(shlex.quote(token) for token in tail))
+    if base == 'find':
+        return _find_effect(tokens[1:])
     if base == 'cd':
         return 'READ_ONLY'
     if base == 'git':
@@ -503,6 +561,8 @@ class ChannelSession:
         self.direct_commits = []
         self.direct_pushes = []
         self._direct_push_targets = []
+        # (name, build_url, commit_field, sha) for pushes to a branch the repository says CI deploys.
+        self.direct_deploys = []
         self.publication_command = None
         self.publication_target = None
         self.publication_results = []
@@ -894,8 +954,15 @@ class ChannelSession:
         commits = ', '.join(sha[:12] for sha in self.direct_commits[-5:]) or 'no commit observed'
         pushes = ', '.join(f'{target} at {sha[:12]}' for target, sha in self.direct_pushes[-5:]) or 'no verified push observed'
         failure = f'\nReason: {error_code[:160]}' if error_code else ''
+        deployment = 'no verified deployment recorded'
+        if self.direct_deploys:
+            from . import deploy_check
+            try:
+                deployment = '; '.join(deploy_check.verify(self.direct_deploys))
+            except Exception:
+                log.exception('Deployment check failed dispatch=%s', self.binding.get('dispatch_id'))
         return (f"Execution record (runtime)\nExecution: {implementation}{failure}\nTests: {tests}\n"
-                f"Commit: {commits}\nPush: {pushes}\nDeployment: no verified deployment recorded")
+                f"Commit: {commits}\nPush: {pushes}\nDeployment: {deployment}")
 
     def recoverable_leases(self, same_agent=False):
         # Write leases only: the Chat API recovers nothing else, and a read lease holds no
@@ -1375,12 +1442,22 @@ class ChannelSession:
             for repo, remote, dst, expected in self._direct_push_targets:
                 if scope.remote_head(repo, remote, dst, runner) == expected:
                     self.direct_pushes.append((f'{remote}/{dst}', expected))
+                    self._declared_deploys(repo, dst, expected, runner)
             self._direct_push_targets = []
         if not scope.COMMIT_MAKERS.search(command or ''):
             return
         for folder in self._commit_folders(command):
             if not self._attribute_direct_commits(folder, query):
                 return
+
+    def _declared_deploys(self, repo, branch, sha, query):
+        """Remember where the repository says CI deploys this branch, read at the pushed commit."""
+        from . import deploy_check
+
+        manifest = query(repo, 'show', f'{sha}:{deploy_check.MANIFEST}')
+        for target in deploy_check.targets(manifest, branch):
+            entry = (target['name'], target['url'], target['field'], sha)
+            self.direct_deploys = [x for x in self.direct_deploys if x[:3] != entry[:3]] + [entry]
 
     def _commit_folders(self, command):
         """Repositories the commit-making Git invocations of a command write to.

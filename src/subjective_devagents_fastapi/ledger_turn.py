@@ -125,6 +125,8 @@ class LedgerTurn:
     approved: bool = False
     publish_attempts: int = 0
     published: dict[str, tuple[bool, str]] = field(default_factory=dict)
+    # With Publish off: what git shows the agent did anyway (uncommitted, committed, pushed).
+    unpublished_state: str = ""
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
@@ -181,8 +183,12 @@ class LedgerTurn:
         else:
             writes = False
         if writes and not self.ledger:
-            return ("Error: LEDGER_PLAN_REQUIRED: call Ledger with action=plan (goal, criteria with "
-                    "check commands, steps, size) before changing anything.")
+            # Say which commands need no plan: an agent that only meant to read retried the
+            # same refused search 19 times (TAGGY-3557, 2026-12-10).
+            return ("Error: LEDGER_PLAN_REQUIRED: this command may change files, so call Ledger with "
+                    "action=plan (goal, criteria with check commands, steps, size) first. Retrying it "
+                    "unchanged is refused again. Reading needs no plan: ls, cat, grep, rg, find, "
+                    "sed -n, head, wc, git status/log/diff/show, and pipes of these (find | xargs grep).")
         self.wrote = self.wrote or writes
         return None
 
@@ -234,6 +240,8 @@ class LedgerTurn:
                 outcome = self._publish(text, results, run, emit)
                 if outcome is not None:
                     return outcome
+            elif self.publish == "off" and self.wrote:
+                self.unpublished_state = self._git_outcome(run)
             return "accept", self._report(text, results, None)
         if self.attempts >= MAX_ATTEMPTS:
             return "stop", ModelResult("blocked", self._report(text, results, f"BLOCKED: checks still fail after "
@@ -289,6 +297,19 @@ class LedgerTurn:
         return "continue", (f"All checks pass{' and the review approved' if self.approved else ''}. Publishing "
                             f"is on for this chat: {task} as described in your instructions, then finish "
                             f"again. The runtime's {key} check says:\n{_tail(output)}")
+
+    def _git_outcome(self, run) -> str:
+        """With Publish off the person may still ask the agent to commit or push: read what git shows."""
+        from .language_models.contracts import ModelResult
+
+        def passes(command):
+            output = run(command, CHECK_SECONDS)
+            return (not isinstance(output, ModelResult) and not str(output).startswith("Error:")
+                    and "[exit code " not in str(output))
+
+        if not passes(self._committed_check()):
+            return "uncommitted"
+        return "pushed" if passes(self._pushed_check()) else "committed"
 
     def _committed_check(self) -> str:
         """Clean working trees everywhere (submodule pointers aside) and a commit made in this task."""
@@ -428,7 +449,12 @@ class LedgerTurn:
         for key, (ok, output) in self.published.items():
             lines.append(f"- [{'pass' if ok else 'FAIL'}] {key}: " + _tail(output, 600).strip().replace("\n", "; "))
         if self.publish == "off" and self.wrote:
-            lines.append("Publish is off for this chat: the changes are left uncommitted.")
+            # Footer lines state what git shows, not only the setting: after an asked-for commit
+            # and push it still said "left uncommitted" (TAGGY-3557, 2026-12-10).
+            lines.append({
+                "committed": "Publish is off for this chat; the changes were committed on request (not pushed).",
+                "pushed": "Publish is off for this chat; the changes were committed and pushed on request.",
+            }.get(self.unpublished_state, "Publish is off for this chat: the changes are left uncommitted."))
         report = "\n".join(lines)
         return f"{headline}\n\n{text}\n{report}" if headline else f"{text}\n{report}"
 

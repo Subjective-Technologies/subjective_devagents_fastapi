@@ -175,3 +175,24 @@ def test_review_diff_still_shows_work_committed_inside_the_submodule(workspace):
     git('commit', '-qam', 'edit', cwd=workspace / 'site')
     diff = turn._diff(real_run)
     assert '+changed' in diff
+
+
+def test_publish_off_footer_reports_a_commit_and_push_made_on_request(workspace):
+    # TAGGY-3557: the person asked "commit push"; the footer still said "left uncommitted".
+    time.sleep(1)
+    turn = LedgerTurn(workspace=str(workspace))
+    turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
+                         'criteria': [{'id': 'form', 'text': 'form', 'check': 'test -f site/form.js'}]})
+    turn.before_tool('Write', {'file_path': str(workspace / 'site/form.js'), 'content': 'x'})
+    (workspace / 'site' / 'form.js').write_text('export default 1\n')
+    action, text = finish(turn)
+    assert action == 'accept' and 'the changes are left uncommitted' in text
+
+    git('add', '.', cwd=workspace / 'site')
+    git('commit', '-qm', 'form', cwd=workspace / 'site')
+    action, text = finish(turn)
+    assert action == 'accept' and 'committed on request (not pushed)' in text and 'left uncommitted' not in text
+
+    git('push', '-q', 'origin', 'HEAD:main', cwd=workspace / 'site')
+    action, text = finish(turn)
+    assert action == 'accept' and 'committed and pushed on request' in text
