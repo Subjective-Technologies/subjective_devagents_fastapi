@@ -97,3 +97,22 @@ def test_a_turn_is_measured_from_its_recorded_events(tmp_path):
     assert 'model call(s) over 1.0' not in text and 'model call(s) over 1m00s' in text
     assert 'tool Bash took 2m10s' in text and 'cancelled by a service restart' in text
     assert 'SCHEDULER_AGENT_UNAVAILABLEx3' in text and 'deferred 1 time(s)' in text
+
+
+def test_a_model_the_routed_account_does_not_serve_is_retried_and_explained():
+    from subjective_devagents_fastapi.language_models import strategies
+    body = ('{"error":{"message":"The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed '
+            'gpt-5.6-sol. (request_id: 7d)","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}')
+    assert strategies.http_error_code(400, body) == 'model_unavailable'
+    assert strategies.http_error_code(400, '{"error":{"message":"bad tool schema"}}') == 'api_http_error'
+    summary = strategies.provider_error_summary(body)
+    assert 'type=invalid_request_error' in summary and 'deepseek-flash' in summary
+    assert strategies.provider_error_summary('{"error":{"message":"key sk-abcdefghijklmnop rejected"}}').count('<redacted>') == 1
+    assert strategies.provider_error_summary('not json') == ''
+
+
+def test_a_stalled_first_attempt_is_given_up_early():
+    from subjective_devagents_fastapi.language_models import strategies
+    assert strategies.stall_limit(0) == strategies.STALL_FLOOR == 150
+    assert strategies.stall_limit(30) == 150 and strategies.stall_limit(60) == 240
+    assert strategies.stall_limit(144) == strategies.API_AGENT_CALL_TIMEOUT

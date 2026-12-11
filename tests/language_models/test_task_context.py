@@ -150,7 +150,7 @@ def test_provider_context_rejection_is_not_resent(monorepo, monkeypatch):
                                              coordination=session), lambda *_: None, lambda: False)
     assert result.error_code == 'context_too_large'
     assert len(proxy.requests) == 2                    # the rejected payload was not retried
-    assert result.checkpoint and 'CONTINUATION_SUMMARY' in result.text
+    assert result.checkpoint and 'CONTINUATION_SUMMARY' not in result.text
 
 
 def test_old_tool_outputs_become_digests_and_pairing_is_kept():

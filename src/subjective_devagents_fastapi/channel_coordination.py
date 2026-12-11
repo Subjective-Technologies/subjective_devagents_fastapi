@@ -476,6 +476,7 @@ CALL_BACKOFF = tuple(float(x) for x in os.environ.get('COORDINATION_CALL_BACKOFF
 CALL_TIMEOUT = _seconds('COORDINATION_CALL_TIMEOUT', 12)
 # Liveness pings tolerate outages through UNREACHABLE_GRACE instead of blocking a tool loop.
 _NO_RETRY = {'touch', 'heartbeat'}
+REVOCATION_POLL = max(1.0, float(os.environ.get('COORDINATION_REVOCATION_POLL', '10') or 10))
 # Bytes of journal state a worker sees (system prompt and snapshot tool), whatever the channel's age.
 CONTEXT_STATE_LIMIT = int(os.environ.get('COORDINATION_CONTEXT_STATE_LIMIT', '8000'))
 TOOL_OPERATIONS = {'task', 'recover_task_lease', 'recover', 'reissue', 'adopt_worktree', 'blocker', 'snapshot', 'acquire', 'release', 'fact', 'decision', 'discovery',
@@ -769,6 +770,8 @@ class ChannelSession:
         if isinstance(usage, dict) and isinstance(usage.get('id'), str):
             self._usage_pending[usage['id']] = usage
         phase = phase or ('working' if tool else None)
+        if phase:
+            self._phase = phase
         now = time.monotonic()
         if tool or phase or usage or now - self._last_touch >= self.heartbeat_interval:
             try:
@@ -1513,7 +1516,13 @@ class ChannelSession:
     def revoked(self):
         if self.terminal:
             return True   # anything still running for this dispatch is cancelled
-        if self.closed or time.monotonic() - self.last_check < 2:
+        # Polled while a model request or a shell command runs. Every poll is a journal write
+        # at the Chat API (~0.45 s) that also blocks this event loop: every 2 s during model
+        # waits it made 360 of one turn's 644 journal calls (TAGGY-3575). While the model
+        # thinks nothing writes, so the poll there is slower; a running command keeps 2 s, so a
+        # lost lease still stops it before its next write.
+        interval = REVOCATION_POLL if getattr(self, '_phase', None) == 'model' else 2
+        if self.closed or time.monotonic() - self.last_check < interval:
             return False
         self.last_check = time.monotonic()
         try:

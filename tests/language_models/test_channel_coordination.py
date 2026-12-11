@@ -501,3 +501,22 @@ def test_agent_prompt_names_the_company_folder(tmp_path, monkeypatch):
     (tmp_path / 'fs' / 'cardnexia' / 'cardnexia').mkdir(parents=True)
     assert f"Company folder: {tmp_path / 'fs' / 'cardnexia' / 'cardnexia'}" in agent_system_prompt(identity)
     assert 'Company folder' not in agent_system_prompt(Identity('runtime', 'codex', workspace=str(tmp_path)))
+
+
+def test_revocation_is_polled_less_often_while_the_model_thinks(bound, monkeypatch):
+    # TAGGY-3575: a 2 s poll during model waits was 360 of one turn's 644 journal calls.
+    session, journal, identity = bound
+    calls = []
+    real = session.call
+    monkeypatch.setattr(session, 'call', lambda op, **data: calls.append(op) or real(op, **data))
+    clock = [1000.0]
+    monkeypatch.setattr('subjective_devagents_fastapi.channel_coordination.time.monotonic', lambda: clock[0])
+    session.last_check = clock[0]
+    session._phase = 'model'
+    clock[0] += 5
+    assert not session.revoked() and calls == []
+    clock[0] += 6
+    assert not session.revoked() and len(calls) == 1
+    session._phase = 'tool'
+    clock[0] += 2.5
+    assert not session.revoked() and len(calls) == 2

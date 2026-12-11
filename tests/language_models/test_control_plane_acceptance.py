@@ -223,8 +223,9 @@ def test_tool_loop_limit_returns_a_structured_continuation_summary(bound, monkey
         result = ApiAgent().run(ModelRequest('t', replace(identity, api_base_url=proxy.url), 'work', timeout=10,
                                              coordination=session), lambda *_: None, lambda: False)
     assert result.status == 'failed' and result.error_code == 'tool_loop_limit_exceeded'
-    assert result.text.startswith('CONTINUATION_SUMMARY')
-    body = json.loads(result.text.split('\n', 1)[1])
+    # TAGGY-3575: the checkpoint travels as data; the reply no longer carries a JSON dump.
+    assert 'CONTINUATION_SUMMARY' not in result.text
+    body = result.checkpoint
     assert body['tool_rounds'] == 2 and body['work_completed'] == ['Edited the parser; now testing.']
     assert any(entry.startswith('pytest -q') for entry in body['tests_passed'] + body['tests_failed'])
     assert {'goal', 'phase', 'files_changed', 'tests_passed', 'tests_failed', 'current_failure', 'verified_facts',
@@ -539,3 +540,18 @@ def test_a_context_handoff_is_not_reported_to_the_user_as_a_failed_send(tmp_path
     assert lines and not any('error (' in line for line in lines)
     stored = core.llm_service.find_conversation(chat['target'], include_messages=True)
     assert [message['text'] for message in stored['messages']] == ['Add .xmi import']
+
+
+def test_a_request_routed_to_an_account_without_the_model_is_retried(bound, monkeypatch):
+    # TAGGY-3575: CLIProxy rotated gpt-5.6-sol onto a DeepSeek key; the Tester stopped on that 400.
+    from dataclasses import replace
+    from subjective_devagents_fastapi.language_models import ApiAgent, ModelRequest
+    from test_api_agent import ScriptedProxy, completion
+    session, journal, identity = bound
+    monkeypatch.setenv('TEST_KEY', 'fixture')
+    wrong = (400, 0, {'error': {'message': 'The supported API model names are deepseek-flash, deepseek-v4-pro, '
+                                           'but you passed gpt-5.6-sol.', 'type': 'invalid_request_error'}})
+    with ScriptedProxy([wrong, completion(content='Tests written.')]) as proxy:
+        result = ApiAgent().run(ModelRequest('t', replace(identity, api_base_url=proxy.url), 'work', timeout=10,
+                                             coordination=session), lambda *_: None, lambda: False)
+    assert result.status == 'completed' and 'Tests written.' in result.text and len(proxy.requests) == 2

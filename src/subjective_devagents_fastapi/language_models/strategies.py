@@ -27,6 +27,15 @@ log = logging.getLogger(__name__)
 MAX_CONTEXT_BYTES = 512 * 1024
 # Bound upstream inference independently of the entire tool loop.
 API_AGENT_CALL_TIMEOUT = 300.0
+# A first model attempt is given up after max(STALL_FLOOR, STALL_FACTOR x this turn's slowest
+# answer) and retried; legitimate answers took up to 2m24s (Sonnet, 2026-12-11).
+STALL_FLOOR = float(os.environ.get("API_AGENT_STALL_SECONDS", "150") or 150)
+STALL_FACTOR = 4.0
+
+
+def stall_limit(slowest_answer: float) -> float:
+    return min(API_AGENT_CALL_TIMEOUT, max(STALL_FLOOR, STALL_FACTOR * slowest_answer))
+
 
 
 def provider_error_code(event: dict) -> str:
@@ -632,6 +641,8 @@ def agent_image_block(attachment) -> dict:
 
 _CONTEXT_WORDS = ("prompt is too long", "context length", "context_length_exceeded", "maximum context",
                   "too many tokens", "input is too long", "context window", "request too large", "too large for the model")
+_MODEL_WORDS = ("supported api model names", "not supported", "unsupported model", "model_not_found",
+                "does not exist", "not found", "unknown model", "invalid model")
 _QUOTA_WORDS = ("usage limit", "quota", "insufficient_quota", "billing", "credit balance", "exceeded your")
 
 
@@ -644,6 +655,11 @@ def http_error_code(status: int, body: str = "") -> str:
     text = (body or "").lower()
     if any(word in text for word in _QUOTA_WORDS):
         return "quota_exhausted"
+    if status in {400, 404} and "model" in text and any(word in text for word in _MODEL_WORDS):
+        # A proxy that rotates accounts sent the model to one that does not serve it
+        # (TAGGY-3575: a DeepSeek key among the Codex logins). The next request may land on
+        # another account, so the caller retries this one.
+        return "model_unavailable"
     if status in {400, 413, 422} and any(word in text for word in _CONTEXT_WORDS):
         # Never resend the same payload: the coordinated caller checkpoints and hands off.
         return "context_too_large"
@@ -662,6 +678,24 @@ def http_error_code(status: int, body: str = "") -> str:
         # the same recovery path.
         return "provider_error"
     return "api_http_error"
+
+
+def provider_error_summary(body: str) -> str:
+    """The provider's own error type and the start of its message, for the service log.
+
+    Only the structured {"error": {...}} fields, cut short: the 400 that stopped TAGGY-3575
+    ("The supported API model names are deepseek-flash, ...") was in that message and
+    nowhere else. Never the request, never a key."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(error, dict):
+        return ""
+    kind = str(error.get("type") or error.get("code") or "")[:60]
+    message = re.sub(r"\s+", " ", str(error.get("message") or ""))[:200]
+    message = re.sub(r"(?i)(sk-|key-|bearer\s+)[A-Za-z0-9_\-]{8,}", r"\1<redacted>", message)
+    return f" type={kind} message={message!r}" if kind or message else ""
 
 
 def agent_text_bytes(messages: list) -> int:
@@ -1152,8 +1186,10 @@ class ApiAgent(ModelStrategy):
             except Exception:  # noqa: BLE001 - a summary must never hide the failure itself
                 checkpoint, summary = None, ""
             if summary:
-                text = (result.text + "\n\n" if result.text else "") + summary
-                result = ModelResult(result.status, text, result.session_id, result.error_code, checkpoint)
+                # The checkpoint travels as structured data (answer["checkpoint"]); pasted into
+                # the reply it showed the person a raw JSON dump instead of what went wrong
+                # (TAGGY-3575). The Chat API reads it from text only for older runtimes.
+                result = ModelResult(result.status, result.text, result.session_id, result.error_code, checkpoint)
         return result
 
     @staticmethod
@@ -1291,6 +1327,7 @@ class ApiAgent(ModelStrategy):
                                        if identity.ssh_host else LocalProcess())
         deadline = time.monotonic() + request.timeout
         scoping_started = time.monotonic()
+        slowest_answer = 0.0
         # Repositories as they were before the first Bash command; None until one runs.
         snapshot: dict | None = None
         edited: set[str] = set()
@@ -1433,8 +1470,15 @@ class ApiAgent(ModelStrategy):
             for attempt in range(3 if coordination else 1):
                 usage_id = str(uuid.uuid4())
                 emit("model_usage", {"id": usage_id, "model": identity.model, "status": "running"})
-                outcome = await self._call(identity, token, messages, tools, max(0.01, deadline - time.monotonic()), cancelled)
+                # A first attempt that runs far past this turn's slowest answer has stalled
+                # upstream: two Grok requests hung the full 5 minutes in TAGGY-3575 and the
+                # retry answered in 5 s. Retries get the full limit.
+                cap = stall_limit(slowest_answer) if attempt == 0 and coordination else API_AGENT_CALL_TIMEOUT
+                call_started = time.monotonic()
+                outcome = await self._call(identity, token, messages, tools,
+                                           max(0.01, min(cap, deadline - time.monotonic())), cancelled)
                 if not isinstance(outcome, ModelResult):
+                    slowest_answer = max(slowest_answer, time.monotonic() - call_started)
                     break
                 emit("model_usage", {"id": usage_id, "model": identity.model, "status": outcome.error_code or outcome.status})
                 if scoping and outcome.status == "timed_out" and deadline <= time.monotonic():
@@ -1443,6 +1487,10 @@ class ApiAgent(ModelStrategy):
                     # The provider refused this payload: never resend it. Checkpoint, hand off.
                     emit("context_compaction", {"provider_rejected": True, "estimated_input_tokens": tokens})
                     return outcome
+                if coordination and outcome.error_code == "model_unavailable" and attempt < 2:
+                    emit("activity", {"text": "Model request went to an account without this model; retrying"})
+                    emit("runtime_status", {"phase": "model"})
+                    continue
                 if not coordination or outcome.status != 'timed_out' or attempt == 2 or deadline <= time.monotonic():
                     if coordination and outcome.status == 'timed_out':
                         return ModelResult('timed_out', 'Model request timed out after retries. Earlier tool calls were not repeated.', error_code='model_request_timed_out')
@@ -1930,8 +1978,9 @@ class ApiAgent(ModelStrategy):
                     # "Codex error (failed): api_http_error" had no way to tell a request the
                     # upstream rejected from a dead gateway. Status and code only — never the
                     # body (it quotes the prompt) and never the key.
-                    log.warning("Provider HTTP error provider=%s model=%s status=%d code=%s",
-                                identity.provider, identity.model, response.status_code, code)
+                    log.warning("Provider HTTP error provider=%s model=%s status=%d code=%s%s",
+                                identity.provider, identity.model, response.status_code, code,
+                                provider_error_summary(response.text[:2000]))
                     return ModelResult("timed_out" if code == "timed_out" else "failed", error_code=code)
                 try:
                     data = response.json()
