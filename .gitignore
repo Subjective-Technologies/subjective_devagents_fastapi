@@ -10,3 +10,6 @@ __pycache__/
 plugins/**/__pycache__/
 .venv/
 .coverage
+
+# Written by company_setup.sh on each server (not part of the release)
+/run-systemd.sh

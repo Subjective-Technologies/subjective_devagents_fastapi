@@ -6,14 +6,26 @@
 # 2. Wait until no turn is queued or running (at most DRAIN_MAX seconds).
 # 3. Restart the service; a fresh process clears the drain flag and takes the queue.
 #
-# Usage (on the VPS, as a user that may sudo):  scripts/drain_restart.sh [--force]
+# Usage (on the VPS, as a user that may sudo):  scripts/drain_restart.sh [--force] [--no-restart]
 #   DRAIN_MAX=1500  seconds to wait before giving up (or restarting anyway with --force)
+#   --no-restart    stop after the wait and leave the runtime draining, so the caller can
+#                   change the checkout while nothing runs, then restart it (update_from_stable.sh)
+#   --cancel        clear the drain flag without restarting
 set -euo pipefail
 SERVICE=${SERVICE:-subjective-devagents-fastapi.service}
 RUN_AS=${RUN_AS:-subjective}
 STATE_DIR=${STATE_DIR:-/home/subjective/.subjective_chat}
 DRAIN_MAX=${DRAIN_MAX:-1500}   # below the chat journal's 1800 s capacity wait
-FORCE=${1:-}
+FORCE=""
+RESTART=1
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=--force ;;
+    --no-restart) RESTART=0 ;;
+    --cancel) sudo -n -u "$RUN_AS" rm -f "$STATE_DIR/DRAINING"; echo "drain cancelled"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 
 busy() {
   sudo -n -u "$RUN_AS" python3 - "$STATE_DIR/language_models.sqlite3" <<'PY'
@@ -42,6 +54,10 @@ while :; do
   echo "waiting for $n running turn(s)... ${waited}s"
   sleep 15
 done
+if [ "$RESTART" = "0" ]; then
+  echo "drained: nothing running; $SERVICE left draining for the caller to restart"
+  exit 0
+fi
 sudo -n systemctl restart "$SERVICE"
 sleep 5
 systemctl is-active "$SERVICE"
