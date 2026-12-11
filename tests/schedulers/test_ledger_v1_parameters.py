@@ -164,8 +164,20 @@ def test_publish_off_leaves_changes_and_says_so(workspace):
     turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
                          'criteria': [{'id': 'readme', 'text': 'readme', 'check': 'test -f README'}]})
     turn.before_tool('Write', {'file_path': str(workspace / 'x'), 'content': 'x'})
+    (workspace / 'x').write_text('x')
     action, text = finish(turn)
     assert action == 'accept' and 'Publish is off for this chat' in text
+
+
+def test_a_turn_that_changed_nothing_has_no_publish_footer(workspace):
+    # TAGGY-3574: a verification turn ran git fetch (counted as a write) and changed nothing;
+    # the footer still said "the changes are left uncommitted".
+    turn = LedgerTurn(workspace=str(workspace))
+    turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
+                         'criteria': [{'id': 'readme', 'text': 'readme', 'check': 'test -f README'}]})
+    assert turn.before_tool('Bash', {'command': 'git fetch origin main -q'}) is None and turn.wrote
+    action, text = finish(turn)
+    assert action == 'accept' and 'Publish is off' not in text and '[pass] readme' in text
 
 
 def test_review_diff_still_shows_work_committed_inside_the_submodule(workspace):
@@ -196,3 +208,56 @@ def test_publish_off_footer_reports_a_commit_and_push_made_on_request(workspace)
     git('push', '-q', 'origin', 'HEAD:main', cwd=workspace / 'site')
     action, text = finish(turn)
     assert action == 'accept' and 'committed and pushed on request' in text
+
+
+def run_finish(turn, text):
+    seen = []
+    async def no_review(_messages):
+        raise AssertionError('no review')
+    return asyncio.run(turn.finish(text, lambda command, seconds: real_run(command, seconds, cwd=turn.workspace),
+                                   no_review, lambda kind, data: seen.append((kind, data)), 'm'))
+
+
+def test_a_closing_question_to_the_person_is_sent_back_once(tmp_path):
+    # TAGGY-3574: "Want me to re-verify the remaining three ..., or is confirming #1 all you needed?"
+    turn = LedgerTurn(workspace=str(tmp_path))
+    asked = 'Confirmed #1.\n\nWant me to re-verify the remaining three as well, or is #1 all you needed?'
+    action, feedback = run_finish(turn, asked)
+    assert action == 'continue' and 'Do not ask' in feedback
+    action, text = run_finish(turn, asked)
+    assert action == 'accept' and text == asked
+
+
+@pytest.mark.parametrize('text', [
+    'All four checks pass. Let me know if you would like a timing comparison on the live page.',
+    'Done.\n\nWould you like me to deploy it too?',
+    'Pushed.\n\nShould I also bump the superproject pointer?',
+])
+def test_offers_and_questions_that_hand_work_back_are_caught(text):
+    from subjective_devagents_fastapi.ledger_turn import asks_back
+    assert asks_back(text)
+
+
+@pytest.mark.parametrize('text', [
+    'Why was it slow? Each load waited for the previous one.\n\nFixed by loading them together.',
+    'If you want end-to-end numbers, the deploy log has them.\n\nAll checks pass.',
+])
+def test_answers_that_do_not_ask_the_person_pass(text):
+    from subjective_devagents_fastapi.ledger_turn import asks_back
+    assert not asks_back(text)
+
+
+def test_a_plan_with_a_manual_check_can_be_redone_before_any_change(tmp_path):
+    # TAGGY-3574: "site responds 200" had no check, so the person was asked to check it.
+    turn = LedgerTurn(workspace=str(tmp_path))
+    first = turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
+                                 'criteria': [{'id': 'site_live', 'text': 'site responds 200', 'check': None}]})
+    assert 'site_live have no check' in first and 'action=plan again' in first
+    second = turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
+                                  'criteria': [{'id': 'site_live', 'text': 'site responds 200',
+                                                'check': 'curl -sf https://example.com/'}]})
+    assert second.startswith('Ledger recorded') and 'no check' not in second
+    assert turn.original == turn.ledger.criteria and not turn.replans
+    turn.before_tool('Write', {'file_path': str(tmp_path / 'x'), 'content': 'x'})
+    assert 'LEDGER_EXISTS' in turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'],
+                                                   'criteria': [{'id': 'a', 'text': 'a', 'check': 'test -f x'}]})

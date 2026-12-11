@@ -55,8 +55,29 @@ SYSTEM = (
     "workspace; prefer the project's own tests, builds or a precise assertion). Use check null "
     "only for what a person must look at. size=large when the change spans several files or "
     "components. Then do the work. When you finish, the runtime runs every check itself and "
-    "returns any failure to you; your own claims do not count as verification."
+    "returns any failure to you; your own claims do not count as verification. Do the whole "
+    "request yourself: never end by asking whether to do more or offering follow-ups as questions. "
+    "When a message is short or unclear (a quoted line of an earlier answer, say), take the most "
+    "complete reading, usually: check that claim and what it depends on, now. Credentials come "
+    "from the Company Key Vault, never from the person."
 )
+
+# Closing lines that hand the work back to the person instead of doing it (TAGGY-3574,
+# 2026-12-11: "Want me to re-verify the remaining three ... or is confirming #1 all you needed?").
+_ASK_BACK = re.compile(
+    r"\b(?:want me to|would you like(?: me)? to|should I|shall I|do you want(?: me)? to|"
+    r"let me know (?:if|whether)|is (?:that|this) all you|if you(?:'d| would)? (?:like|want)(?: me)? to)\b", re.I)
+ASK_BACK_FEEDBACK = (
+    "Your answer ends by asking the person whether to do more. Do not ask: if it belongs to what "
+    "they asked (checking, testing, finishing or delivering the request), do it now with your tools "
+    "and report the result; if it is outside the request, state it in one line as a possible "
+    "follow-up, without a question. Then finish again.")
+
+
+def asks_back(text: str) -> bool:
+    """True when the closing paragraph asks the person whether to do more work."""
+    paragraphs = [part for part in re.split(r"\n\s*\n", str(text or "").strip()) if part.strip()]
+    return bool(paragraphs) and bool(_ASK_BACK.search(paragraphs[-1][-600:]))
 
 PUBLISH_SYSTEM = {
     "commit": (
@@ -127,6 +148,7 @@ class LedgerTurn:
     published: dict[str, tuple[bool, str]] = field(default_factory=dict)
     # With Publish off: what git shows the agent did anyway (uncommitted, committed, pushed).
     unpublished_state: str = ""
+    asked_back: bool = False
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
@@ -145,7 +167,7 @@ class LedgerTurn:
             return self._show()
         if action not in {"plan", "replan"}:
             return "Error: LEDGER_INVALID: action must be plan, replan or show."
-        if action == "plan" and self.ledger:
+        if action == "plan" and self.ledger and (self.attempts or self.wrote):
             return "Error: LEDGER_EXISTS: the plan is recorded; use action=replan with a reason to change it."
         if action == "replan":
             if not self.ledger:
@@ -166,8 +188,15 @@ class LedgerTurn:
             self.original = [dict(item) for item in ledger.criteria]
         self.ledger = ledger
         checks = sum(1 for item in ledger.criteria if item["check"])
+        manual = [item["id"] for item in ledger.criteria if not item["check"]]
+        note = ""
+        if manual:
+            # A null check is handed to the person; "site responds 200" was (TAGGY-3574, 2026-12-11).
+            note = (f" Criteria {', '.join(manual)} have no check, so the person must check them by hand. If a "
+                    "command can prove one (curl a URL, run a test or build, ask git or an API), call Ledger "
+                    "with action=plan again now, before any change, with that check.")
         return (f"Ledger recorded: {len(ledger.criteria)} criteria, {checks} checked by the runtime, "
-                f"size {ledger.size}. Do the work now; the runtime runs the checks when you finish.")
+                f"size {ledger.size}. Do the work now; the runtime runs the checks when you finish." + note)
 
     def before_tool(self, name: str, arguments: dict) -> str | None:
         if name in {"Write", "Edit"}:
@@ -201,6 +230,10 @@ class LedgerTurn:
         """
         from .language_models.contracts import ModelResult
 
+        if not self.asked_back and asks_back(text):
+            self.asked_back = True
+            emit("activity", {"text": "Ledger: the answer asked the person to decide; doing it instead"})
+            return "continue", ASK_BACK_FEEDBACK
         if not self.ledger:
             if not self.wrote:
                 return "accept", text
@@ -308,7 +341,9 @@ class LedgerTurn:
                     and "[exit code " not in str(output))
 
         if not passes(self._committed_check()):
-            return "uncommitted"
+            # A verification turn writes nothing but still runs commands that count as writes
+            # (git fetch); its footer said "the changes are left uncommitted" (TAGGY-3574).
+            return "uncommitted" if _has_changes(self._diff(run)) else "unchanged"
         return "pushed" if passes(self._pushed_check()) else "committed"
 
     def _committed_check(self) -> str:
@@ -448,7 +483,7 @@ class LedgerTurn:
             lines.append(note)
         for key, (ok, output) in self.published.items():
             lines.append(f"- [{'pass' if ok else 'FAIL'}] {key}: " + _tail(output, 600).strip().replace("\n", "; "))
-        if self.publish == "off" and self.wrote:
+        if self.publish == "off" and self.wrote and self.unpublished_state != "unchanged":
             # Footer lines state what git shows, not only the setting: after an asked-for commit
             # and push it still said "left uncommitted" (TAGGY-3557, 2026-12-10).
             lines.append({

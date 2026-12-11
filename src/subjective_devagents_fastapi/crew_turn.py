@@ -88,6 +88,7 @@ class CrewTurn:
         self.workspace = workspace
         self.publish = publish if publish in {"off", "commit", "push"} else "off"
         self.asked_marker = False
+        self.asked_back = False
         self.ship_attempts = 0
         self.ledger = None
         if self.stage == "build":
@@ -134,6 +135,14 @@ class CrewTurn:
             if verdict != "accept":
                 return verdict, value
             text = value
+        elif not self.asked_back:
+            from .ledger_turn import ASK_BACK_FEEDBACK, asks_back
+            # The next role answers, not the person: routing lines aside, no closing question.
+            body = "\n".join(line for line in str(text or "").splitlines()
+                              if not re.match(r"\s*(?:HANDOFF|VERDICT)\s*:", line, re.I))
+            if asks_back(body):
+                self.asked_back = True
+                return "continue", ASK_BACK_FEEDBACK
         wanted = MARKERS.get(self.stage)
         if wanted and marker(text, wanted[0]) not in wanted[1] and not self.asked_marker:
             self.asked_marker = True
