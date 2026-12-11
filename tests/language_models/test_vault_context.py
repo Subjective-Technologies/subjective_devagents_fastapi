@@ -340,3 +340,64 @@ sys.exit(probe.returncode)
         check=False, timeout=10,
     )
     assert result.returncode == 0
+
+
+# --- any credential, for any agent of the company on this server ------------------------
+
+API_KEY = 'sk-fixture-only-deepseek-0123456789'
+
+
+def test_a_command_gets_exactly_the_credentials_it_names(dispatch):
+    _create()
+    _create('DEEPSEEK_API_KEY', API_KEY)
+    _create('LOG_LEVEL', 'info')
+    _create('PATH', '/evil')
+    assert vault_context.command_environment(dispatch, 'ls -la') == {}
+    assert vault_context.command_environment(dispatch, 'curl -H "Authorization: Bearer $DEEPSEEK_API_KEY" x') == {
+        'DEEPSEEK_API_KEY': API_KEY}
+    both = vault_context.command_environment(dispatch, 'echo ${LOG_LEVEL} && TOKEN=$GITHUB_TOKEN gh repo list')
+    assert both == {'LOG_LEVEL': 'info', 'GITHUB_TOKEN': TOKEN}
+    assert vault_context.command_environment(dispatch, 'echo $PATH $UNKNOWN_NAME') == {}
+    with pytest.raises(ModelError, match='not over SSH'):
+        vault_context.command_environment(dispatch, 'echo $DEEPSEEK_API_KEY', remote=True)
+    dispatch.delegation = {'owner_id': 'plain-member'}
+    with pytest.raises(ModelError, match='owner or admin'):
+        vault_context.command_environment(dispatch, 'echo $DEEPSEEK_API_KEY')
+
+
+def test_handed_out_values_are_masked_but_settings_are_not(dispatch):
+    vault_context.remember(dispatch, {'DEEPSEEK_API_KEY': API_KEY, 'LOG_LEVEL': 'info',
+                                      'NEXT_PUBLIC_BASE_URL': 'https://example.com/app'})
+    text = f'key={API_KEY} level=info base=https://example.com/app'
+    assert vault_context.mask(text, dispatch) == 'key=[vault:DEEPSEEK_API_KEY] level=info base=https://example.com/app'
+    assert vault_context.mask({'diff': ['+' + API_KEY], 'n': 1}, dispatch) == {'diff': ['+[vault:DEEPSEEK_API_KEY]'], 'n': 1}
+    assert vault_context.mask(text, SimpleNamespace()) == text
+
+
+def test_asking_the_person_for_a_token_points_at_the_vault_once(dispatch):
+    assert vault_context.credential_question_hint(dispatch, 'Which browser should I target?') is None
+    hint = vault_context.credential_question_hint(dispatch, 'Please give me the Cloudflare API token')
+    assert hint.startswith('Error: CREDENTIAL_IN_VAULT')
+    assert vault_context.credential_question_hint(dispatch, 'I still need the API key') is None
+
+
+def test_an_agent_uses_a_credential_in_bash_without_ever_seeing_it(repo, monkeypatch):  # noqa: F811
+    _create('DEEPSEEK_API_KEY', API_KEY)
+    session = session_for(repo, OwnershipJournal())
+    session.delegation = {'owner_id': 'owner-user'}
+    monkeypatch.setenv('K', 'test-key')
+    events = []
+    command = 'printf %s "$DEEPSEEK_API_KEY" | wc -c; echo "key is $DEEPSEEK_API_KEY"'
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call('use', 'Bash', command=command)]),
+        completion(content='Done.'),
+    ]) as proxy:
+        request = ModelRequest('turn', replace(session.identity, api_base_url=proxy.url), 'Call the API.',
+                               timeout=10, coordination=session)
+        ApiAgent().run(request, lambda kind, data: events.append((kind, data)), lambda: False)
+    sent = json.dumps(proxy.requests[-1][2])
+    tool_output = next(m['content'] for m in proxy.requests[-1][2]['messages'] if m.get('role') == 'tool')
+    assert str(len(API_KEY)) in tool_output and 'key is [vault:DEEPSEEK_API_KEY]' in tool_output
+    assert API_KEY not in sent and API_KEY not in json.dumps(events)
+    assert any(kind == 'activity' and 'Company Key Vault: DEEPSEEK_API_KEY' in data.get('text', '')
+               for kind, data in events)

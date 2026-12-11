@@ -20,7 +20,11 @@ VAULT_TOOLS = {
     'ListCompanyCredentials': {
         'type': 'function', 'function': {
             'name': 'ListCompanyCredentials',
-            'description': 'List available company Key Vault credential names for this assignment.',
+            'description': ('List the company Key Vault credential names. Use any of them in Bash by writing '
+                            '$NAME (or ${NAME}) in the command: the runtime sets that variable for that one '
+                            'command and masks its value in every output. Example: '
+                            'CLOUDFLARE_API_TOKEN=$CLOUDFLARE_API_TOKEN_2 npx wrangler deploy. Never ask the '
+                            'person for a credential listed here, and never write a value into a file you commit.'),
             'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
         },
     },
@@ -64,6 +68,16 @@ VAULT_TOOLS = {
 }
 
 
+# $NAME and ${NAME} in a shell command. Single-quoted text is matched too: setting an unused
+# variable is harmless, and a missed reference would make the command fail without the value.
+_REFERENCE = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)')
+_SYSTEM_NAMES = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'LANG', 'TERM', 'TMPDIR',
+                 'HOSTNAME', 'IFS', 'PS1', 'PS2', 'PS4', 'ENV', 'BASH_ENV', 'LD_PRELOAD', 'LD_LIBRARY_PATH'}
+# Shorter values (true, 1, info) are settings, and masking them would garble ordinary output.
+MASK_MIN = 8
+_ASKS_FOR_CREDENTIAL = re.compile(r'(?i)\b(token|credential|api[ _-]?key|secret|password|passwd|access key)s?\b')
+
+
 def available(coordination):
     return bool(
         getattr(coordination, 'delegation', None)
@@ -94,7 +108,71 @@ def read_value(coordination, name):
         raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.') from None
     if not value:
         raise ModelError('credential_unavailable', 'This credential is unavailable in the company Key Vault.')
+    remember(coordination, {name: value})
     return value
+
+
+def remember(coordination, values):
+    """Values this turn handed out: every later tool output and event is masked with them."""
+    known = dict(getattr(coordination, 'vault_values', None) or {})
+    known.update(values)
+    coordination.vault_values = known
+
+
+def command_environment(coordination, command, remote=False):
+    """{NAME: value} for every Key Vault credential a Bash command names as $NAME.
+
+    Any agent of the company on this server gets the credentials its command needs, without
+    asking a person: the value goes into that command's environment only, never into the
+    model's context, and mask() hides it in what the command prints."""
+    if not available(coordination) or '$' not in (command or ''):
+        return {}
+    try:
+        names = set(company_key_vault.runtime_names())
+    except company_key_vault.VaultError:
+        raise ModelError('vault_unavailable', 'Company Key Vault is unavailable.') from None
+    wanted = [name for name in dict.fromkeys(_REFERENCE.findall(command))
+              if name in names and name not in _SYSTEM_NAMES]
+    if not wanted:
+        return {}
+    if remote:
+        raise ModelError('vault_access_denied', 'Company credentials are only used on this server, not over SSH.')
+    return {name: read_value(coordination, name) for name in wanted}
+
+
+def mask(value, coordination):
+    """`value` (text, or a dict/list of them) with every handed-out credential replaced by [vault:NAME]."""
+    known = getattr(coordination, 'vault_values', None) if coordination is not None else None
+    if not known:
+        return value
+    pairs = sorted(((name, secret) for name, secret in known.items()
+                    if isinstance(secret, str) and len(secret) >= MASK_MIN and not name.startswith('NEXT_PUBLIC_')),
+                   key=lambda pair: -len(pair[1]))
+
+    def hide(item):
+        if isinstance(item, str):
+            for name, secret in pairs:
+                if secret in item:
+                    item = item.replace(secret, f'[vault:{name}]')
+            return item
+        if isinstance(item, dict):
+            return {key: hide(entry) for key, entry in item.items()}
+        if isinstance(item, (list, tuple)):
+            return type(item)(hide(entry) for entry in item)
+        return item
+
+    return hide(value)
+
+
+def credential_question_hint(coordination, question):
+    """The first time a turn asks the person for a credential the vault may hold, point at the vault."""
+    if (not available(coordination) or getattr(coordination, 'vault_hinted', False)
+            or not _ASKS_FOR_CREDENTIAL.search(question or '')):
+        return None
+    coordination.vault_hinted = True
+    return ('Error: CREDENTIAL_IN_VAULT: do not ask the person for credentials. Call ListCompanyCredentials and '
+            'use the one you need in Bash as $NAME. Ask only if the credential you need is not listed '
+            '(then this question goes through).')
 
 
 def push_target(arguments, workspace):

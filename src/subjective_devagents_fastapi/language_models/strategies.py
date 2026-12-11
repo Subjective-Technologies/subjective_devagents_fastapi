@@ -1634,6 +1634,21 @@ class ApiAgent(ModelStrategy):
 
     @staticmethod
     def _dispatch(call: dict, tools: dict, identity, transport, cancelled, timeout, emit, edited=None, coordination=None, fenced=False):
+        """Run one tool call. Company credentials the turn used are masked in its result and events."""
+        from ..vault_context import mask
+
+        def masked_emit(kind, data):
+            emit(kind, mask(data, coordination))
+
+        result = ApiAgent._dispatch_tool(call, tools, identity, transport, cancelled, timeout, masked_emit,
+                                         edited, coordination, fenced)
+        if isinstance(result, ModelResult):
+            from dataclasses import replace as _replace
+            return _replace(result, text=mask(result.text, coordination)) if result.text else result
+        return mask(result, coordination)
+
+    @staticmethod
+    def _dispatch_tool(call: dict, tools: dict, identity, transport, cancelled, timeout, emit, edited=None, coordination=None, fenced=False):
         name = (call.get("function") or {}).get("name") or ""
         call_id = str(call.get("id") or "")
         try:
@@ -1650,6 +1665,11 @@ class ApiAgent(ModelStrategy):
             result = read_editor_document(coordination.editor_document, arguments)
             emit('tool_result', {'tool_call_id': call_id, 'name': name, 'ok': not result.startswith('Error:')})
             return result
+        if name == 'AskUser' and coordination is not None:
+            from ..vault_context import credential_question_hint
+            hint = credential_question_hint(coordination, str(arguments.get('question') or ''))
+            if hint:
+                return hint
         if name in ('ListCompanyCredentials', 'CheckGitHubRepositoryAccess'):
             from ..vault_context import run_tool
             emit('tool_call', {'tool_call_id': call_id, 'name': name, 'detail': 'Company Key Vault'})
@@ -1705,7 +1725,7 @@ class ApiAgent(ModelStrategy):
             from ..workspace_fence import mutation_fence
             try:
                 with mutation_fence(coordination):
-                    return ApiAgent._dispatch(call, tools, identity, transport, cancelled, timeout, emit, edited, coordination, True)
+                    return ApiAgent._dispatch_tool(call, tools, identity, transport, cancelled, timeout, emit, edited, coordination, True)
             except ModelError as error:
                 if publishing:
                     coordination.publication_problem = (error.code, str(error))
@@ -1825,11 +1845,23 @@ class ApiAgent(ModelStrategy):
         if name in {"Write", "Edit"} and edited is not None and arguments.get("file_path"):
             # Already shown by the tool's own diff; the end-of-turn Bash diff skips it.
             edited.add(os.path.normpath(os.path.join(identity.workspace or "/", str(arguments["file_path"]))))
+        vault_env = {}
+        if name == 'Bash' and coordination is not None and not push_credential:
+            # Any company credential the command names as $NAME, for this command only.
+            from ..vault_context import command_environment
+            try:
+                vault_env = command_environment(coordination, str(arguments.get('command') or ''),
+                                                remote=bool(identity.ssh_host))
+            except ModelError as error:
+                return f'Error: {error.code}: {error}'
+            if vault_env:
+                emit("activity", {"text": "Company Key Vault: " + ", ".join(sorted(vault_env))})
+        command_env = {**vault_env, **(push_env or {})}
         try:
             publication_command = getattr(coordination, 'publication_command', None) if name == 'Bash' else None
             execution_arguments = {**arguments, 'command': publication_command} if publication_command else arguments
             result = execute_agent_tool(name, execution_arguments, identity, transport, cancelled, timeout, emit,
-                                        **({'env_override': push_env} if push_env else {}))
+                                        **({'env_override': command_env} if command_env else {}))
         except ToolAbort as abort:
             emit("tool_result", {
                 "tool_call_id": call_id, "name": name, "ok": False,
