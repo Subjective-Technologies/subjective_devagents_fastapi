@@ -79,22 +79,29 @@ _ASKS_FOR_CREDENTIAL = re.compile(r'(?i)\b(token|credential|api[ _-]?key|secret|
 
 
 def available(coordination):
+    """Every AI agent working an assignment on this company server (user decision 2026-12-11).
+
+    People reach the vault only through the Key Vault page, for company owners and admins
+    (company_key_vault.current_owner). An agent needs no person's role: it is the company's
+    agent on the company's server, and asking a person for a credential stalls the task."""
     return bool(
-        getattr(coordination, 'delegation', None)
+        coordination is not None
+        and getattr(coordination, 'binding', None)
         and not getattr(coordination, 'editor_request', None)
         and company_key_vault.configured()
     )
 
 
 def _authorize(coordination):
-    """An approved, live dispatch whose owner is an owner or admin of this server's company."""
-    if (not available(coordination) or not coordination.start_acknowledged
-            or coordination.closed or coordination.blocked or coordination.terminal):
+    """A live assignment on this server. A finished, cancelled or revoked one reads nothing."""
+    if (not available(coordination) or getattr(coordination, 'closed', False)
+            or getattr(coordination, 'blocked', False) or getattr(coordination, 'terminal', None)):
         raise ModelError('vault_access_denied', 'Key Vault access requires an active company assignment.')
-    # A failed or revoked dispatch cannot use its old approval to read credentials.
-    coordination.call('touch')
-    if not company_key_vault.may_use_vault(coordination.delegation['owner_id']):
-        raise ModelError('vault_access_denied', 'Only an active company owner or admin can authorize vault access.')
+    if getattr(coordination, 'delegation', None):
+        if not coordination.start_acknowledged:
+            raise ModelError('vault_access_denied', 'Key Vault access requires an active company assignment.')
+        # A failed or revoked dispatch cannot use its old admission to read credentials.
+        coordination.call('touch')
 
 
 def read_value(coordination, name):

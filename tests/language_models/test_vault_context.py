@@ -153,6 +153,7 @@ def test_access_is_asked_of_worktwins_with_the_service_token_and_cached(monkeypa
 @pytest.fixture
 def dispatch():
     return SimpleNamespace(
+        binding={'channel_id': 'c', 'dispatch_id': 'd'},
         delegation={'owner_id': 'owner-user'}, start_acknowledged=True, editor_request=None,
         closed=False, blocked=False, terminal=None, runtime_profile={'network_access': True},
         call=Mock(),
@@ -174,9 +175,13 @@ def test_agent_tools_use_the_local_vault_for_the_dispatch_owner(monkeypatch, dis
                                      {'credential': 'GITHUB_TOKEN', 'repository': 'Example/Repo'}, dispatch)
     assert json.loads(checked) == {'repository': 'Example/Repo', 'read_access': True}
     dispatch.call.assert_called_with('touch')
+    # Any agent of the company may use it, whoever started the task (user decision 2026-12-11).
     dispatch.delegation = {'owner_id': 'plain-member'}
-    with pytest.raises(ModelError, match='owner or admin'):
+    assert json.loads(vault_context.run_tool('ListCompanyCredentials', {}, dispatch)) == {'names': ['GITHUB_TOKEN']}
+    dispatch.terminal = 'completed'
+    with pytest.raises(ModelError, match='active company assignment'):
         vault_context.run_tool('ListCompanyCredentials', {}, dispatch)
+    dispatch.terminal = None
     dispatch.start_acknowledged = False
     with pytest.raises(ModelError, match='active company assignment'):
         vault_context.read_value(dispatch, 'GITHUB_TOKEN')
@@ -207,7 +212,7 @@ def test_push_environment_sends_the_token_to_github_only(dispatch, tmp_path):
         vault_context.push_environment(dispatch, 'GITHUB_TOKEN')
 
 
-def test_clone_environment_uses_github_token_only_for_an_authorized_dispatch(dispatch):
+def test_clone_environment_uses_github_token_for_any_live_assignment(dispatch):
     assert vault_context.clone_environment(dispatch) is None          # vault has no GITHUB_TOKEN
     _create('GITHUB_TOKEN_DASHBOARD')
     assert vault_context.clone_environment(dispatch) is None          # only that exact name is used
@@ -216,9 +221,12 @@ def test_clone_environment_uses_github_token_only_for_an_authorized_dispatch(dis
     assert env['GIT_CONFIG_KEY_2'] == 'http.https://github.com/.extraHeader'
     assert env == vault_context.push_environment(dispatch, 'GITHUB_TOKEN')
     dispatch.delegation = {'owner_id': 'plain-member'}
-    assert vault_context.clone_environment(dispatch) is None
-    dispatch.delegation = None
-    assert vault_context.clone_environment(dispatch) is None
+    assert vault_context.clone_environment(dispatch) == env           # any member's task
+    dispatch.editor_request = ('doc', 'rev')
+    assert vault_context.clone_environment(dispatch) is None          # an editor request has no shell
+    dispatch.editor_request = None
+    dispatch.binding = None
+    assert vault_context.clone_environment(dispatch) is None          # no assignment at all
 
 
 def test_agent_push_runs_through_the_push_guards_with_the_vault_config(repo, monkeypatch):  # noqa: F811
@@ -361,7 +369,9 @@ def test_a_command_gets_exactly_the_credentials_it_names(dispatch):
     with pytest.raises(ModelError, match='not over SSH'):
         vault_context.command_environment(dispatch, 'echo $DEEPSEEK_API_KEY', remote=True)
     dispatch.delegation = {'owner_id': 'plain-member'}
-    with pytest.raises(ModelError, match='owner or admin'):
+    assert vault_context.command_environment(dispatch, 'echo $DEEPSEEK_API_KEY') == {'DEEPSEEK_API_KEY': API_KEY}
+    dispatch.closed = True
+    with pytest.raises(ModelError, match='active company assignment'):
         vault_context.command_environment(dispatch, 'echo $DEEPSEEK_API_KEY')
 
 
