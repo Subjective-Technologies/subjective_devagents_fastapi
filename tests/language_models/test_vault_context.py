@@ -201,7 +201,7 @@ def test_push_environment_sends_the_token_to_github_only(dispatch, tmp_path):
         'Authorization: Basic ')
     assert probe('config', '--get-urlmatch', 'http.extraheader', 'https://evil.example/Repo.git') == ''
     assert vault_context.push_command({'credential': 'GITHUB_TOKEN', 'repository': 'site'}, '/w') == \
-        'git -C /w/site push origin HEAD:main'
+        'git -C /w/site push origin HEAD:refs/heads/main'
     with pytest.raises(ModelError, match='branch'):
         vault_context.push_command({'credential': 'GITHUB_TOKEN', 'repository': 'site', 'branch': '-f'}, '/w')
     _create('NOT_GITHUB', 'plain-password')

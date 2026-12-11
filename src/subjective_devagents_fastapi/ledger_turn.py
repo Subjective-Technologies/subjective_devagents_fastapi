@@ -90,7 +90,7 @@ PUBLISH_SYSTEM = {
         "asks you to publish: commit inside each repository whose files you changed (for a submodule, "
         "inside the submodule) with a message that names the task, then push each of those commits to "
         "that repository's main branch: `git -C <repo> fetch origin`, rebase onto origin/main if it moved, "
-        "then `git -C <repo> push origin HEAD:main`. If that push has no credentials (publickey or "
+        "then `git -C <repo> push origin HEAD:refs/heads/main`. If that push has no credentials (publickey or "
         "authentication refused) and the PushWithCompanyCredential tool is available, push with it instead, "
         "naming a GitHub token from ListCompanyCredentials (usually GITHUB_TOKEN). Never ask for or copy a token. "
         "Leave the parent repository's submodule pointer alone. "
@@ -315,6 +315,7 @@ class LedgerTurn:
             if not ok:
                 break
         if all(ok for ok, _ in self.published.values()) and len(self.published) == len(steps):
+            self.push_verified = self.publish == "push"
             emit("activity", {"text": "Ledger: " + ("committed and pushed" if self.publish == "push" else "committed")
                               + ", verified by the runtime"})
             return None

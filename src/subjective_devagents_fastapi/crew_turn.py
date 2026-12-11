@@ -104,7 +104,7 @@ class CrewTurn:
         if self.stage == "ship":
             push = self.publish == "push"
             text = text.format(push=(", then push each commit to that repository's main branch (fetch, rebase "
-                                     "onto origin/main if it moved, `git -C <repo> push origin HEAD:main`)"
+                                     "onto origin/main if it moved, `git -C <repo> push origin HEAD:refs/heads/main`)"
                                      if push else "; do not push"),
                                pushed=" and pushes" if push else "")
         return TEAM + text + ("\n" + self.ledger.system() if self.ledger else "")
@@ -175,6 +175,7 @@ class CrewTurn:
                 emit("activity", {"text": f"Crew: publishing not complete ({key})"})
                 return "continue", (f"The runtime's {key} check failed. Finish publishing, then reply again:\n"
                                     f"{output[-1500:]}")
+        self.push_verified = self.publish == "push"
         emit("activity", {"text": "Crew: " + ("committed and pushed" if self.publish == "push" else "committed")
                           + ", verified by the runtime"})
         return "accept", text + "\n\nShip (verified by the runtime): " + (

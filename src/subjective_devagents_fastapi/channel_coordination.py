@@ -1113,8 +1113,8 @@ class ChannelSession:
                         raise ModelError('BLOCKED_EXECUTION_CAPABILITY', f'This dispatch has no {capability}')
                     if not capability and not profile.get('shell_exec', True):
                         raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'This dispatch has no general shell execution')
-                from .publication_scope import COMMIT_MAKERS, PUSH
-                if not profile.get('git_write', True) and (COMMIT_MAKERS.search(command) or PUSH.search(command)):
+                from .publication_scope import COMMIT_MAKERS, publishes
+                if not profile.get('git_write', True) and (COMMIT_MAKERS.search(command) or publishes(command)):
                     raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'This dispatch has no git_write')
             if self.identity:
                 from .deploy_methods import refuse_local_deploy
@@ -1162,7 +1162,7 @@ class ChannelSession:
         else:
             target = str((Path(self.identity.workspace) / arguments.get('file_path', '')).resolve())
         auto_publish = False
-        if name == 'Bash' and not self.direct_execution and self.delegation and scope.PUSH.search(command):
+        if name == 'Bash' and not self.direct_execution and self.delegation and scope.publishes(command):
             # The journal still authorizes the lease and exact commit range. Only an isolated,
             # literal push can ask for a repository lease automatically in older chat modes.
             folder, _, _, _ = scope.legacy_push(command, self.identity.workspace)
@@ -1310,7 +1310,7 @@ class ChannelSession:
             for folder in self._commit_folders(command):
                 self._heads_before = {**getattr(self, '_heads_before', {}),
                                       folder: (query(folder, 'rev-parse', 'HEAD'), time.time())}
-        if not scope.PUSH.search(command or '') or not self.identity:
+        if not scope.publishes(command) or not self.identity:
             return
         if self.direct_execution and (not runner or not (self.runtime_profile or {}).get('network_access')):
             raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'Pushing to a Git remote requires authorized network access')
@@ -1321,7 +1321,9 @@ class ChannelSession:
         candidates = []
         targets = scope.push_targets(command, folder, strict=self.direct_execution)
         if self.direct_execution and not targets:
-            raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Push one named remote branch explicitly')
+            raise ModelError('PUBLICATION_SCOPE_UNVERIFIED', 'Push one named remote branch explicitly: '
+                             'git -C <repo> push origin HEAD:refs/heads/<branch>, or PushWithCompanyCredential '
+                             'when the push needs a token (no inline Git configuration)')
         for repo, remote, src, dst in targets:
             if runner:
                 checked = self._covering_check(str(repo.resolve()))
@@ -1357,7 +1359,7 @@ class ChannelSession:
         self._commit_observations = {}
         self._flush_commit_observations()
         invocations = list(scope.git_segments(command, self.identity.workspace))
-        if scope.PUSH.search(command) or any(argv[0] == 'push' for _, argv in invocations):
+        if scope.publishes(command) or any(argv[0] == 'push' for _, argv in invocations):
             folder, remote, src, dst = scope.legacy_push(command, self.identity.workspace)
             if self.runtime_profile and not self.runtime_profile.get('network_access', True):
                 raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'Pushing requires authorized network access')
@@ -1453,7 +1455,7 @@ class ChannelSession:
         if not self.direct_execution:
             self._after_legacy_bash(query)
             return
-        if runner and scope.PUSH.search(command or ''):
+        if runner and scope.publishes(command):
             for repo, remote, dst, expected in self._direct_push_targets:
                 if scope.remote_head(repo, remote, dst, runner) == expected:
                     self.direct_pushes.append((f'{remote}/{dst}', expected))

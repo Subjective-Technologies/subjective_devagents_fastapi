@@ -73,7 +73,7 @@ def test_plan_endpoint_validates_and_returns_the_settings():
 def test_hooks_read_the_publish_setting():
     identity = type('Identity', (), {'workspace': '/w'})()
     assert ledger_turn_hooks(identity, {'publish': 'push'}).publish == 'push'
-    assert 'push origin HEAD:main' in ledger_turn_hooks(identity, {'publish': 'push'}).system()
+    assert 'push origin HEAD:refs/heads/main' in ledger_turn_hooks(identity, {'publish': 'push'}).system()
     assert ledger_turn_hooks(identity, {'publish': 'bogus'}).publish == 'off'
     assert ledger_turn_hooks(identity).publish == 'off'
     assert 'Publishing' not in ledger_turn_hooks(identity).system()

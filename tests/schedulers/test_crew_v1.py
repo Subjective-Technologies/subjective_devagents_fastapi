@@ -153,7 +153,7 @@ def test_a_missing_routing_line_is_asked_for_once():
     assert finish(turn, 'Looks fine.') == ('accept', 'Looks fine.')
     assert finish(CrewTurn('plan'), 'Spec\nHANDOFF: build') == ('accept', 'Spec\nHANDOFF: build')
     assert 'Crew stage SHIP' in CrewTurn('ship', publish='push').system()
-    assert 'push origin HEAD:main' in CrewTurn('ship', publish='push').system()
+    assert 'push origin HEAD:refs/heads/main' in CrewTurn('ship', publish='push').system()
     assert 'do not push' in CrewTurn('ship', publish='commit').system()
 
 

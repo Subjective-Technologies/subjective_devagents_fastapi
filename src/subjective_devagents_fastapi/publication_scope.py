@@ -17,6 +17,52 @@ MAX_RANGE = 200
 COMMIT_OPERATIONS = {'commit', 'cherry-pick', 'merge', 'rebase', 'am', 'revert', 'pull'}
 
 
+# Global git options that take the next word as their value.
+_GIT_VALUED_OPTIONS = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env',
+                       '--exec-path'}
+
+
+def _git_subcommands(command):
+    """The subcommand of every git invocation in a shell command, after git's own options.
+
+    PUSH only matches option values without spaces, so `git -c http.<url>.extraheader="AUTHORIZATION:
+    basic ..." push` was not seen as a push: it ran unchecked and its result was never verified."""
+    from .channel_coordination import _split_shell
+
+    # A $(...) or `...` substitution may hold | or ; that would split the command it sits in:
+    # read each substitution as its own command and leave a placeholder word in its place.
+    text, inner = command or '', []
+    substitution = re.compile(r'\$\(([^()]*)\)|`([^`]*)`')
+    while True:
+        replaced = substitution.sub(lambda match: inner.append(match.group(1) or match.group(2) or '') or 'SUBST',
+                                    text)
+        if replaced == text:
+            break
+        text = replaced
+    found = [name for part in inner for name in _git_subcommands(part)]
+    for part, _separator in _split_shell(text):
+        try:
+            tokens = shlex.split(part)
+        except ValueError:
+            if re.search(r'\bgit\b.*\bpush\b', part):
+                found.append('push')    # cannot be parsed: treat a possible push as one
+            continue
+        for index, token in enumerate(tokens):
+            if Path(token).name != 'git':
+                continue
+            rest = tokens[index + 1:]
+            while rest and rest[0].startswith('-'):
+                rest = rest[2:] if rest[0] in _GIT_VALUED_OPTIONS else rest[1:]
+            if rest:
+                found.append(rest[0])
+    return found
+
+
+def publishes(command):
+    """Whether a shell command runs git push, in any spelling."""
+    return bool(PUSH.search(command or '')) or 'push' in _git_subcommands(command)
+
+
 def git(cwd, *args, timeout=15):
     try:
         done = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True, timeout=timeout)

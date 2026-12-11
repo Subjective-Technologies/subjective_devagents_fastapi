@@ -1546,6 +1546,10 @@ class ApiAgent(ModelStrategy):
                     for diff in bash_file_diffs(snapshot, identity, transport, cancelled, budget, edited):
                         emit("file_diff", diff)
                 publication_problem = getattr(coordination, "publication_problem", None)
+                if publication_problem and getattr(hooks, "push_verified", False):
+                    # The turn's own pushed check found every commit of the task on origin's main:
+                    # an earlier refused or unconfirmed push no longer describes the outcome.
+                    coordination.publication_problem = publication_problem = None
                 if publication_problem:
                     code, reason = publication_problem
                     return ModelResult("blocked", f"{text}\n\nBLOCKED: push unverified ({code}). {reason}",
@@ -1765,9 +1769,9 @@ class ApiAgent(ModelStrategy):
                     return f"Error: {error.code}: {error}"
         from ..channel_coordination import shell_effect
         from ..channel_coordination import ChannelSession
-        from ..publication_scope import PUSH
-        publishing = name == "Bash" and isinstance(coordination, ChannelSession) and bool(
-            PUSH.search(str(arguments.get("command", ""))))
+        from ..publication_scope import publishes
+        publishing = name == "Bash" and isinstance(coordination, ChannelSession) and publishes(
+            str(arguments.get("command", "")))
         if coordination and identity.sandbox == 'workspace-write' and not fenced and (name in {"Write", "Edit"} or
                 (name == "Bash" and shell_effect(str(arguments.get("command", ""))) != "READ_ONLY")):
             from ..workspace_fence import mutation_fence

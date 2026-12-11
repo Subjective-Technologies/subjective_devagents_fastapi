@@ -354,3 +354,98 @@ def test_observed_commit_is_replayed_after_callback_outage(repo, tmp_path, monke
     assert observation['dispatch_id'] == 'second' and observation['observed_dispatch_id'] == 'first'
     with store.connection() as database:
         assert not database.execute('SELECT 1 FROM coordination_commit_outbox').fetchall()
+
+
+def test_company_credential_push_passes_the_strict_direct_execution_check(repo):
+    """TAGGY-3576: PushWithCompanyCredential ran `push origin HEAD:main`, which the strict check
+    refuses ('git push origin HEAD:refs/heads/branch'), so the tool could never push in direct execution."""
+    from subjective_devagents_fastapi import vault_context
+    command = vault_context.push_command({'credential': 'GITHUB_TOKEN', 'repository': str(repo)}, '/')
+    [(folder, remote, source, destination)] = scope.push_targets(command, str(repo), strict=True)
+    assert (folder.resolve(), remote, source, destination) == (repo.resolve(), 'origin', 'HEAD', 'main')
+    assert scope.legacy_push(command, str(repo))[1:] == ('origin', 'HEAD', 'main')
+
+
+@pytest.mark.parametrize('command', [
+    'cd /w && git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(echo -n x:$T | base64 -w0)" '
+    'push origin HEAD:main',
+    'git -c http.extraheader=AUTHORIZATION:$(printf x | base64) push origin HEAD:main',
+    'git --git-dir=/w/.git push origin main',
+    'GIT_ASKPASS=/x git push origin HEAD:main',
+    'echo $(git push origin main)',
+    'git push origin HEAD:refs/heads/main',
+])
+def test_every_spelling_of_git_push_is_a_publication(command):
+    """An inline -c value with spaces hid the push from the check: it ran unverified (TAGGY-3576)."""
+    assert scope.publishes(command)
+
+
+@pytest.mark.parametrize('command', [
+    'git commit -qm "fix the push button"', 'git log --grep push', 'npm run push', 'git status && git diff',
+    'git -c user.name=a commit -m x',
+])
+def test_commands_that_only_mention_push_are_not_publications(command):
+    assert not scope.publishes(command)
+
+
+def test_hidden_push_is_refused_in_direct_execution(repo):
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+    session = session_for(repo, OwnershipJournal())
+    session.scheduler = SimpleV1()
+    session.runtime_profile = {'network_access': True}
+    command = f'cd {repo} && git -c http.https://github.com/.extraheader="AUTHORIZATION: basic x y" push origin HEAD:main'
+    with pytest.raises(ModelError) as error:
+        session.check_publication(command, runner=scope.git)
+    assert error.value.code == 'PUBLICATION_SCOPE_UNVERIFIED'
+
+
+def test_a_push_the_turn_verified_clears_an_earlier_refusal(repo, monkeypatch):
+    """The agent pushed after the runtime refused a push; the turn's own pushed check found every
+    commit on origin/main. The earlier refusal must not turn the verified result into 'blocked'."""
+    from types import SimpleNamespace
+    from subjective_devagents_fastapi.schedulers.models import ExecutionPolicy
+
+    class Verified:
+        push_verified = False
+
+        def tools(self):
+            return {}
+
+        def system(self):
+            return ''
+
+        def handles(self, name):
+            return False
+
+        def before_tool(self, name, arguments):
+            return None
+
+        async def finish(self, text, run, ask, emit, model=''):
+            self.push_verified = True
+            return 'accept', text
+
+    hooks = Verified()
+    session = session_for(repo, OwnershipJournal())
+    session.lease_id = None
+    session.scheduler = SimpleNamespace(execution_policy=ExecutionPolicy(turn_hooks=lambda *_: hooks))
+    monkeypatch.setenv('K', 'test-key')
+    script = [completion(tool_calls=[tool_call('push', 'Bash', command='git push origin HEAD:main')]),
+              completion(content='Pushed.')]
+    with ScriptedProxy(script) as proxy:
+        request = ModelRequest('turn', replace(session.identity, api_base_url=proxy.url), 'Push the commit.',
+                               timeout=5, coordination=session)
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == 'completed', result.text
+    assert session.publication_problem is None
+
+    hooks.finish = lambda *args, **kwargs: _accept_unverified(args[0])
+    hooks.push_verified = False
+    with ScriptedProxy(script) as proxy:
+        request = ModelRequest('turn', replace(session.identity, api_base_url=proxy.url), 'Push the commit.',
+                               timeout=5, coordination=session)
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == 'blocked' and 'push unverified' in result.text
+
+
+async def _accept_unverified(text):
+    return 'accept', text

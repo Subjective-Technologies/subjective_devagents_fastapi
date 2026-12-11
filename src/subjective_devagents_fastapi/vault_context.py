@@ -50,7 +50,7 @@ VAULT_TOOLS = {
             'description': ('Push the current commit (HEAD) of a repository folder to a branch of its origin on '
                             'GitHub, signed in with a named GitHub token from the company Key Vault. Use it when '
                             'a plain git push has no credentials. The runtime runs '
-                            '`git -C <repository> push origin HEAD:<branch>` with the same checks as any push; '
+                            '`git -C <repository> push origin HEAD:refs/heads/<branch>` with the same checks as any push; '
                             'the token never appears in the chat or in your shell.'),
             'parameters': {
                 'type': 'object',
@@ -195,7 +195,8 @@ def push_target(arguments, workspace):
 def push_command(arguments, workspace):
     """The literal push the runtime runs for PushWithCompanyCredential. Holds no secret."""
     folder, branch = push_target(arguments, workspace)
-    return f'git -C {shlex.quote(folder)} push origin HEAD:{branch}'
+    # The explicit refs/heads/ form is the only one the strict (direct execution) push check accepts.
+    return f'git -C {shlex.quote(folder)} push origin HEAD:refs/heads/{branch}'
 
 
 def push_environment(coordination, credential):
