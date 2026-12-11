@@ -239,10 +239,13 @@ class LanguageModel:
         log.info("LanguageModel turn started turn_id=%s identity=%s", identifier, turn["identity"]["id"])
         # What the turn did, posted with a coordinated answer: changed files and steps.
         trail = {'diffs': [], 'steps': []}
+        from ..turn_timing import TurnClock
+        clock = TurnClock(queued_seconds=time.time() - float(turn.get("created") or time.time()))
 
         def remember(kind, data):
             if not isinstance(data, dict):
                 return
+            clock.observe(kind, data)
             if kind == 'file_diff' and isinstance(data.get('path'), str) and isinstance(data.get('diff'), str):
                 trail['diffs'] = (trail['diffs'] + [{'path': data['path'], 'status': data.get('status') or 'modified',
                                                      'diff': data['diff'][:100_000]}])[-50:]
@@ -315,8 +318,18 @@ class LanguageModel:
             except ModelError as error:
                 result = ModelResult("interrupted", error_code=error.code)
         if getattr(coordination, "direct_execution", False):
+            clock.coordination = getattr(coordination, "call_stats", {}) or {}
             report = coordination.direct_report(result.status, result.error_code)
+            # Where the time went, so a slow turn shows its bottleneck in the chat itself.
+            report += "\n" + clock.line()
             result = replace(result, text=(result.text + "\n\n" if result.text else "") + report)
+        # Before finish(): its event stays the last one, which clients read as the outcome.
+        try:
+            if coordination is not None:
+                clock.coordination = getattr(coordination, "call_stats", {}) or {}
+            self.store.event(identifier, "turn_timing", clock.summary())
+        except Exception:
+            log.exception("LanguageModel could not record turn timing turn_id=%s", identifier)
         try:
             answer = {'text': result.text, 'error_code': result.error_code, **work_trail(trail),
                       **({'checkpoint': result.checkpoint} if result.checkpoint else {})}

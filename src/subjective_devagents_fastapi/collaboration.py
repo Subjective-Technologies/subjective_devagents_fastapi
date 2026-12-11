@@ -37,9 +37,14 @@ def fetch_assignment(hint):
             response = client.post(base + route, headers={'X-Workflow-Service-Token': token})
         payload = response.json()
         if response.status_code != 200 or not payload.get('ok'):
+            import re
             error = payload.get('error')
-            if isinstance(error, dict) and error.get('code') in {'WORKSPACE_CHANGED', 'STAGE_DEPENDENCIES'}:
-                raise ModelError(error['code'], str(error.get('message') or error['code'])[:400])
+            code = error.get('code') if isinstance(error, dict) else None
+            # Pass the Chat API's own refusal code on (SCHEDULER_AGENT_UNAVAILABLE, STALE_ASSIGNMENT ...):
+            # it decides whether retrying can help. Collapsed into one generic code, a refusal no retry
+            # could fix was retried until "not started within 120s" (TAGGY-3575, 2026-12-11).
+            if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}', code):
+                raise ModelError(code, str(error.get('message') or code)[:400])
             raise ModelError('runtime_assignment_unavailable', 'Approved runtime assignment is unavailable')
         job = payload['data']
     except (httpx.HTTPError, ValueError, KeyError, TypeError):

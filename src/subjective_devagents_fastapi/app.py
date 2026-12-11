@@ -2224,9 +2224,15 @@ async def unhandled_error(request: Request, error: Exception) -> JSONResponse:
 async def api_collaboration_execute(request: Request, body: dict = Body(...)):
     from .collaboration import execute
     from .language_models.contracts import ModelError
+    started = time.monotonic()
     try:
         return await asyncio.to_thread(execute, core().llm_service, body)
     except ModelError as error:
+        # The access log only said "409 Conflict"; the reason was visible nowhere on this server.
+        binding = body.get('binding') if isinstance(body, dict) and isinstance(body.get('binding'), dict) else {}
+        core().log('warning' if error.code != 'runtime_busy' else 'info', 'Collaboration dispatch refused', {
+            'code': error.code, 'dispatchId': str(binding.get('dispatch_id') or '')[:80],
+            'ms': int((time.monotonic() - started) * 1000)})
         # The message is a fixed, non-secret explanation (e.g. which Node version is missing).
         return JSONResponse(status_code=409, content={'ok': False, 'error': error.code, 'message': str(error)[:400]})
 

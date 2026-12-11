@@ -178,6 +178,27 @@ def test_assignment_lookup_never_follows_redirects(monkeypatch):
     assert len(seen) == 1 and 'untrusted' not in seen[0]
 
 
+@pytest.mark.parametrize(('body', 'code'), [
+    ({'ok': False, 'error': {'code': 'SCHEDULER_AGENT_UNAVAILABLE', 'message': 'The original runtime provider is unavailable'}},
+     'SCHEDULER_AGENT_UNAVAILABLE'),
+    ({'ok': False, 'error': {'code': 'STALE_ASSIGNMENT', 'message': 'Task revision changed'}}, 'STALE_ASSIGNMENT'),
+    ({'ok': False, 'error': {'code': 'not a code; drop table', 'message': 'x'}}, 'runtime_assignment_unavailable'),
+    ({'ok': False, 'error': 'text'}, 'runtime_assignment_unavailable'),
+])
+def test_a_refused_assignment_keeps_the_chat_apis_reason(monkeypatch, body, code):
+    # TAGGY-3575: every refusal became runtime_assignment_unavailable, which the Chat API retries,
+    # so a refusal no retry can fix ended as "not started within 120s".
+    import httpx
+    monkeypatch.setenv('COORDINATION_CALLBACK_URL', 'https://configured-chat.example')
+    monkeypatch.setenv('SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN', 'existing-service-fixture')
+    client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(409, json=body)), **kwargs))
+    with pytest.raises(ModelError) as raised:
+        collaboration.fetch_assignment({'binding': {'channel_id': 'channel', 'dispatch_id': 'dispatch'}})
+    assert raised.value.code == code
+
+
 def test_read_only_runtime_does_not_recover_writer_leases(system):
     s = system
     first = s.journal.mutate(s.channel, 'owner', {'op': 'dispatch', 'agent_id': 'ai_coder', 'assignment': 'work'})['dispatch']

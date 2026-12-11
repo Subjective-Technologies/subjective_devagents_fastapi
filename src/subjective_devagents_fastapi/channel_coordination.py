@@ -596,6 +596,18 @@ class ChannelSession:
         finish spent the unit's whole 30 s stop timeout and the process was SIGKILLed before
         it could record the outcome.
         """
+        # Every journal call is a synchronous round trip to the Chat API; the turn's Timing
+        # line reports their count and time so that overhead is visible (TAGGY-3575).
+        stats = self.__dict__.setdefault('call_stats', {})
+        began = time.monotonic()
+        try:
+            return self._call_with_retry(op, **data)
+        finally:
+            entry = stats.setdefault(op, [0, 0.0])
+            entry[0] += 1
+            entry[1] += time.monotonic() - began
+
+    def _call_with_retry(self, op, **data):
         delays = () if op in _NO_RETRY or self._is_stopping() else CALL_BACKOFF
         for attempt in range(len(delays) + 1):
             try:
