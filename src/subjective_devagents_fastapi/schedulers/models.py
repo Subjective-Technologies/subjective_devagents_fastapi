@@ -89,6 +89,8 @@ class Action(str, Enum):
     ROUTE_LEGACY_RESULT = 'ROUTE_LEGACY_RESULT'
     REQUEST_RESCOPE = 'REQUEST_RESCOPE'
     BLOCK_IMPLEMENTATION_SCOPE = 'BLOCK_IMPLEMENTATION_SCOPE'
+    # A structured strategy passes the same task revision to the next agent (crew_v1).
+    HANDOFF = 'HANDOFF'
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,9 @@ class SchedulerDecision:
     decision_id: str | None = None
     manager: str | None = None
     mentioned_agents: tuple[str, ...] = ()
+    # The strategy's stage the dispatched agent works in (crew_v1), and a short note for it.
+    stage: str | None = None
+    note: str = ''
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,9 @@ class Assignment:
     agent_id: str
     manager: str | None
     roster: tuple[tuple[str, tuple[str, ...]], ...]
+    # The strategy stage of this dispatch and the chat's strategy settings, as (id, value) pairs.
+    stage: str = ''
+    parameters: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,8 @@ class ExecutionPolicy:
     parse_legacy_reply: bool = True
     prompt_suffix: str = ''
     direct_prompt: bool = False
+    # Give on_outcome the agent's reply with structured outcomes too (crew_v1 reads its handoff line).
+    outcome_reply: bool = False
     # Optional per-turn hooks factory ((identity, chat strategy settings) -> hooks object) that the agent loop consults;
     # None for every scheduler that does not supply one, so their turns run unchanged.
     turn_hooks: object = None

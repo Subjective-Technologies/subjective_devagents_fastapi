@@ -191,10 +191,13 @@ def _execute_approved(service, job):
                                          if isinstance(key, str) and isinstance(value, str)}
                                         if isinstance(settings, dict) else {})
         if scheduler:
+            stage = execution.get('scheduler_stage')
             channel.scheduler_assignment = Assignment(
                 binding['agent_id'], execution.get('manager_agent_id'),
                 tuple((agent, tuple(str(name) for name in (entry.get('display_name'), entry.get('handle'), agent) if name))
                       for agent, entry in execution['agents'].items()),
+                stage=stage if isinstance(stage, str) else '',
+                parameters=tuple(sorted(channel.scheduler_parameters.items())),
             )
         channel.runtime_profile = {**selected.as_dict(), 'node_versions': list(selected.node_versions),
                                    'python_versions': list(selected.python_versions),

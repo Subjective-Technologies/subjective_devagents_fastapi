@@ -29,7 +29,7 @@ def test_catalog_declares_the_settings_of_the_new_strategies_only():
     assert ledger['publish']['default'] == 'off'
     assert [choice['value'] for choice in ledger['publish']['choices']] == ['off', 'commit', 'push']
     assert [spec['id'] for spec in entries['simple_v1']['parameters']] == ['agent']
-    assert all(entry['parameters'] == [] for key, entry in entries.items() if key not in {'ledger_v1', 'simple_v1'})
+    assert all(entry['parameters'] == [] for key, entry in entries.items() if key not in {'ledger_v1', 'simple_v1', 'crew_v1'})
 
 
 def test_validation_fills_defaults_and_refuses_bad_values():

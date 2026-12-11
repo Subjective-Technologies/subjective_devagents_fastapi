@@ -21,7 +21,7 @@ def test_registered_beside_the_others_without_becoming_default(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     registry = configured_registry()
     entries = {entry.id: entry for entry in registry.list()}
-    assert set(entries) == {'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1'}
+    assert set(entries) == {'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1', 'crew_v1'}
     assert entries['ledger_v1'].display_name == 'Plan, Build, Verify'
     assert not entries['ledger_v1'].is_default and entries['legacy_multi_agent'].is_default
     # Without a preference the existing default still plans the task.

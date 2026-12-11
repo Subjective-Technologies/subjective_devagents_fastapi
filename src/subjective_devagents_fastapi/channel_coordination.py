@@ -1610,7 +1610,9 @@ class ChannelSession:
 
             observed = ('cancelled' if status == 'cancelled' and not self.blocked
                         and error_code != 'service_restarted' else outcome)
-            reply = result.get('text') if self.scheduler.execution_policy.parse_legacy_reply and result else ''
+            policy = self.execution_policy or self.scheduler.execution_policy
+            wants_reply = policy.parse_legacy_reply or getattr(policy, 'outcome_reply', False)
+            reply = result.get('text') if wants_reply and result else ''
             decision = self.scheduler.on_outcome(ExecutionOutcome(
                 observed, self.pending_user_decision, error_code, self.scheduler_assignment, reply or '',
             ))
