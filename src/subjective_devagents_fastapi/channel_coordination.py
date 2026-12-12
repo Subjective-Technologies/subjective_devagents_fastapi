@@ -466,10 +466,14 @@ def _seconds(name, default):
 
 
 # How long a running turn tolerates an unreachable journal before it stops. A Chat API
-# redeploy restarts its container (cold boot plus Litestream restore takes up to ~2
-# minutes); 30 seconds killed every running agent on every deploy. Keep it below the
-# journal's heartbeat timeout (300 s) so a revived journal still sees this worker alive.
-UNREACHABLE_GRACE = _seconds('COORDINATION_UNREACHABLE_GRACE', 240)
+# redeploy restarts its container; 30 seconds killed every running agent on every deploy,
+# and 240 s still did: on 2026-12-12 the 18:21 UTC deploy kept the journal away for more
+# than 4 minutes and two Coders failed with coordination_unavailable. The journal counts a
+# worker's heartbeat silence from its own start (coordination.PROCESS_STARTED), so a worker
+# that waited out the restart is still alive when the journal comes back.
+UNREACHABLE_GRACE = _seconds('COORDINATION_UNREACHABLE_GRACE', 600)
+# Pause between checks while a write waits for the journal to come back.
+OUTAGE_RETRY = _seconds('COORDINATION_OUTAGE_RETRY', 10)
 # Bounded exponential backoff for one coordination request (seconds between tries).
 CALL_BACKOFF = tuple(float(x) for x in os.environ.get('COORDINATION_CALL_BACKOFF', '1,2,4,8').split(',') if x.strip())
 # One coordination request's HTTP deadline. A cold journal (container start plus Litestream
@@ -1166,6 +1170,27 @@ class ChannelSession:
         else:
             return self.compact_state(result['state'])
         return json.dumps(result, sort_keys=True)
+
+    def wait_out_outage(self, cancelled=None):
+        """A write found the journal unreachable. True after a pause when it is worth another try.
+
+        A guarded write used to fail the whole turn on the first coordination_unavailable, so a
+        Chat API deploy killed every agent that ran a command during the restart. The write
+        waits instead, within the same UNREACHABLE_GRACE the liveness pings allow; it still
+        runs only after the journal has checked it."""
+        now = time.monotonic()
+        self._unreachable_since = self._unreachable_since or now
+        left = UNREACHABLE_GRACE - (now - self._unreachable_since)
+        if left <= 0 or self.terminal or self.revocation is not None or (cancelled and cancelled()):
+            return False
+        log.info('Coordination unreachable; write waits channel=%s for=%ds',
+                 self.binding['channel_id'], int(now - self._unreachable_since))
+        deadline = now + min(OUTAGE_RETRY, left)
+        while time.monotonic() < deadline:
+            if cancelled and cancelled():
+                return False
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        return True
 
     def guard(self, name, arguments, *, runner=None):
         if self.terminal:

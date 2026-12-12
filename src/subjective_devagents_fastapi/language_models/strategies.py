@@ -492,6 +492,13 @@ class Api(ModelStrategy):
 
 TOOL_OUTPUT_LIMIT = 20_000  # characters kept per tool result; bounds context growth across rounds
 MAX_TOOL_ROUNDS = 200
+# Replies cut off at the provider's output cap that one turn recovers from by asking for
+# smaller steps; past this the turn fails as incomplete_provider_output.
+MAX_CUT_OFF_REPLIES = 2
+CUT_OFF_KEEP_CHARS = 2000
+CUT_OFF_NOTICE = ("Your last reply was cut off at the model's output limit, so none of it ran and no tool "
+                  "call was made. Work in smaller steps: change a large file with several Edit calls or "
+                  "write it in parts, and keep each reply short.")
 # A coder that only searches used to run until the task timeout (as long as 30 minutes)
 # or until 200 rounds. Each round is another model request. Twelve rounds is enough for
 # a fast coder to read the files and edit them. A slow model spends minutes on each
@@ -1366,7 +1373,7 @@ class ApiAgent(ModelStrategy):
                                                         "planning_turns": 0, "files_modified": 0,
                                                         "checks_completed": 0})
 
-        def turn_limit_handoff():
+        def turn_limit_handoff(limit=None):
             """The fixed per-turn deadline ran out while the agent was still working.
 
             TAGGY-3575 (2026-12-11, turn 84c8378e): a Crew Builder made 85 steady model calls,
@@ -1380,8 +1387,8 @@ class ApiAgent(ModelStrategy):
                     and getattr(coordination, "successor_available", False)):
                 return None
             emit("turn_limit_handoff", {"timeout_s": request.timeout, "rounds": progress.get("rounds", 0)})
-            emit("activity", {"text": f"Reached the {round(request.timeout / 60)}-minute turn limit while still "
-                                      f"working; the task continues in a new turn from this checkpoint"})
+            emit("activity", {"text": f"Reached {limit or f'the {round(request.timeout / 60)}-minute turn limit'} "
+                                      f"while still working; the task continues in a new turn from this checkpoint"})
             return ModelResult("failed", error_code="context_handoff")
 
         def scoping_limit():
@@ -1420,6 +1427,7 @@ class ApiAgent(ModelStrategy):
 
         seen_reads: dict[str, int] = {}
         excluded_rounds, excluded_seconds = 0, 0.0
+        cut_off_replies = 0
         for _ in range(MAX_TOOL_ROUNDS):
             progress["rounds"] += 1
             counted = progress["rounds"] - excluded_rounds
@@ -1561,6 +1569,18 @@ class ApiAgent(ModelStrategy):
             if isinstance(text, str) and text.strip() and not user_decision:
                 emit("message", {"text": text})
             calls = message.get("tool_calls") or []
+            if not calls and finish_reason in {"length", "max_tokens"} and cut_off_replies < MAX_CUT_OFF_REPLIES:
+                # The reply hit the provider's output cap (2026-12-12: Sonnet wrote 28,760 and then
+                # 32,000 output tokens, a whole file in one call, and the turn failed as
+                # incomplete_provider_output). Nothing in a cut-off reply ran. Keep only its
+                # start, so the next request does not carry the truncated bulk, and ask for
+                # smaller steps.
+                cut_off_replies += 1
+                emit("activity", {"text": "The model's reply hit its output limit; asking for smaller steps"})
+                head = text[:CUT_OFF_KEEP_CHARS] if isinstance(text, str) else ""
+                messages.append({"role": "assistant", "content": head + "\n[cut off at the output limit]"})
+                messages.append({"role": "user", "content": CUT_OFF_NOTICE})
+                continue
             assistant_entry = {"role": "assistant", "content": message.get("content")}
             if calls:
                 assistant_entry["tool_calls"] = calls
@@ -1732,7 +1752,14 @@ class ApiAgent(ModelStrategy):
             if scoping and repeat_stop:
                 emit("activity", {"text": "Stopped: coder repeated a search instead of editing"})
                 return scoping_limit()
-        return scoping_limit() if scoping else ModelResult("failed", error_code="tool_loop_limit_exceeded")
+        if scoping:
+            return scoping_limit()
+        # 200 rounds is a budget like the turn deadline, not a fault: 2026-12-12 a Coder spent
+        # its time budget, continued, and its second turn failed here, which ended the task.
+        # Hand it to a successor briefed from the checkpoint (bounded by the Chat API's
+        # successor chain limit), exactly as the deadline does.
+        return turn_limit_handoff(f"the {MAX_TOOL_ROUNDS}-step turn limit") or ModelResult(
+            "failed", error_code="tool_loop_limit_exceeded")
 
     @staticmethod
     def _dispatch(call: dict, tools: dict, identity, transport, cancelled, timeout, emit, edited=None, coordination=None, fenced=False):
@@ -1898,12 +1925,21 @@ class ApiAgent(ModelStrategy):
                         return (ModelResult("blocked", text) if coordination.pending_user_decision
                                 else text)
                     return ModelResult("completed", text)
-                if git_runner:
-                    coordination.guard(name, arguments, runner=git_runner)
-                    if coordination.direct_execution:
-                        coordination.check_publication(str(arguments.get("command", "")), runner=git_runner)
-                else:
-                    coordination.guard(name, arguments)
+                while True:
+                    try:
+                        if git_runner:
+                            coordination.guard(name, arguments, runner=git_runner)
+                            if coordination.direct_execution:
+                                coordination.check_publication(str(arguments.get("command", "")), runner=git_runner)
+                        else:
+                            coordination.guard(name, arguments)
+                        break
+                    except ModelError as error:
+                        # A Chat API restart: wait for the journal instead of failing the turn.
+                        wait = getattr(coordination, 'wait_out_outage', None)
+                        if error.code != 'coordination_unavailable' or not callable(wait) or not wait(cancelled):
+                            raise
+                        emit("activity", {"text": "Coordination journal unreachable; waiting before this step"})
             except ModelError as error:
                 if publishing:
                     coordination.publication_problem = (error.code, str(error))

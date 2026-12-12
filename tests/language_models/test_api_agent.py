@@ -960,3 +960,103 @@ def test_model_refused_on_every_try_ends_as_not_served_not_a_retryable_error(req
         request = replace(request_data, coordination=control, identity=replace(request_data.identity, api_base_url=proxy.url))
         result = ApiAgent().run(request, lambda *_: None, lambda: False)
     assert result.error_code == 'model_not_served' and len(proxy.requests) == 3
+
+
+def test_reply_cut_off_at_the_output_limit_asks_for_smaller_steps(request_data, monkeypatch):
+    """2026-12-12: Sonnet wrote 32,000 output tokens (a whole file in one reply) and the turn
+    failed as incomplete_provider_output. A cut-off reply ran nothing: keep only its start,
+    ask for smaller steps and continue."""
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    with ScriptedProxy([
+        completion(content="x" * 50_000, finish_reason="length"),
+        completion(tool_calls=[tool_call("1", "Bash", command="echo hi")]),
+        completion(content="Done in smaller steps."),
+    ]) as proxy:
+        request = replace(request_data, identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "completed" and result.text == "Done in smaller steps."
+    second = proxy.requests[1][2]["messages"]
+    assert second[-1]["role"] == "user" and "output limit" in second[-1]["content"]
+    assert second[-2]["role"] == "assistant" and len(second[-2]["content"]) < 2_100
+
+
+def test_replies_cut_off_again_and_again_still_fail(request_data, monkeypatch):
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    with ScriptedProxy([completion(content="x", finish_reason="length") for _ in range(4)]) as proxy:
+        request = replace(request_data, identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "failed" and result.error_code == "incomplete_provider_output"
+    assert len(proxy.requests) == 3
+
+
+def test_tool_loop_limit_while_still_working_hands_off_to_a_successor(request_data, monkeypatch):
+    """2026-12-12: a Coder continued after its time budget and its second turn failed at the
+    200-step limit, which ended the task. The step limit is a budget like the deadline."""
+    from types import SimpleNamespace
+
+    from subjective_devagents_fastapi.language_models import strategies
+    from subjective_devagents_fastapi.schedulers.models import ExecutionPolicy
+
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    monkeypatch.setattr(strategies, 'MAX_TOOL_ROUNDS', 5)
+    calls = []
+
+    async def respond(_identity, _token, _messages, _tools, _timeout, _cancelled):
+        calls.append(1)
+        return {'tool_calls': [tool_call(str(len(calls)), 'Read', file_path=f'f{len(calls)}.py')]}, 'tool_calls', {}
+
+    events = []
+    control = SimpleNamespace(context=lambda: 'test', revoked=lambda: False, checkpoint=lambda *_: None,
+                              successor_available=True,
+                              execution_policy=ExecutionPolicy(guard_coder_scoping=False, fixed_deadline=True))
+    agent = ApiAgent()
+    monkeypatch.setattr(agent, '_call', respond)
+    monkeypatch.setattr(agent, '_dispatch', lambda *_a, **_k: 'file body')
+    result = agent.run(replace(request_data, timeout=1000, coordination=control),
+                       lambda kind, data: events.append((kind, data)), lambda: False)
+    assert result.status == 'failed' and result.error_code == 'context_handoff'
+    assert len(calls) == 5
+    assert any(kind == 'activity' and '5-step turn limit' in data['text'] for kind, data in events)
+
+
+def test_a_write_waits_out_a_journal_restart_instead_of_failing(request_data, monkeypatch):
+    """2026-12-12 18:21 UTC: a Chat API deploy kept the journal away for minutes and agents that
+    ran a command then failed with coordination_unavailable. The write waits and then runs."""
+    from subjective_devagents_fastapi.language_models.contracts import ModelError
+
+    class Coordination:
+        def __init__(self):
+            self.guards, self.waits = 0, 0
+
+        def revoked(self):
+            return False
+
+        def context(self):
+            return "Coordinated test workspace."
+
+        def guard(self, name, arguments):
+            self.guards += 1
+            if self.guards <= 2:
+                raise ModelError('coordination_unavailable', 'down')
+
+        def wait_out_outage(self, cancelled):
+            self.waits += 1
+            return True
+
+        def observed(self, name, ok):
+            pass
+
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    target = request_data.identity.workspace + "/note.txt"
+    open(target, "w").write("source")
+    coordination = Coordination()
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call("1", "Read", file_path=target)]),
+        completion(content="Read it."),
+    ]) as proxy:
+        request = replace(request_data, coordination=coordination,
+                          identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "completed" and result.text == "Read it."
+    assert coordination.waits == 2 and coordination.guards == 3
+    assert "source" in proxy.requests[1][2]["messages"][-1]["content"]

@@ -602,3 +602,16 @@ def test_the_lease_heartbeat_runs_in_the_background_and_revocation_reaches_the_a
         time.sleep(0.01)
     session.stop_activity_sender()
     assert session.revoked() is True and session.revocation == 'LEASE_REVOKED' and len(heartbeats) >= 2
+
+
+def test_write_waits_for_the_journal_only_within_the_grace(bound, monkeypatch):
+    import subjective_devagents_fastapi.channel_coordination as cc
+    session, journal, identity = bound
+    monkeypatch.setattr(cc, 'OUTAGE_RETRY', 0.01)
+    # A Chat API restart can keep the journal away for more than 4 minutes (2026-12-12).
+    assert cc.UNREACHABLE_GRACE >= 600
+    session._unreachable_since = None
+    assert session.wait_out_outage(lambda: False)
+    assert not session.wait_out_outage(lambda: True)
+    session._unreachable_since = time.monotonic() - cc.UNREACHABLE_GRACE - 1
+    assert not session.wait_out_outage(lambda: False)
