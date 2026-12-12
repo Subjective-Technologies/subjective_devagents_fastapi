@@ -850,7 +850,7 @@ class ChannelSession:
 
     def _send_loop(self):
         while not self._sender_stop:
-            self._sender_wake.wait(1.0)
+            self._sender_wake.wait(min(1.0, self._poll_interval()))
             self._sender_wake.clear()
             while not self._sender_stop and self.can_execute():
                 payload, self._sender_next = self._sender_next, None
@@ -858,10 +858,20 @@ class ChannelSession:
                     break
                 try:
                     self._send_touch(payload)
+                    if not self.lease_id:
+                        self.last_check = time.monotonic()   # that touch was the liveness poll
                 except ModelError as error:
                     self._sender_error = error
                 except Exception:  # noqa: BLE001 - a progress ping never kills the runtime
                     log.exception('Coordination activity ping failed channel=%s', self.binding['channel_id'])
+            # The lease heartbeat that revoked() made on the agent's thread every 2 s during a
+            # command: 236 of them in one turn, each waited for (2026-12-12).
+            if (not self._sender_stop and self.can_execute() and self.revocation is None
+                    and time.monotonic() - self.last_check >= self._poll_interval()):
+                try:
+                    self._poll_revocation()
+                except Exception:  # noqa: BLE001 - a liveness poll never kills the runtime
+                    log.exception('Coordination liveness poll failed channel=%s', self.binding['channel_id'])
 
     def start(self, identity, version, agent_role=None):
         self.identity = identity
@@ -1579,16 +1589,25 @@ class ChannelSession:
         return True
 
     def revoked(self):
-        if self.terminal:
+        if self.terminal or self.revocation is not None:
             return True   # anything still running for this dispatch is cancelled
         # Polled while a model request or a shell command runs. Every poll is a journal write
         # at the Chat API (~0.45 s) that also blocks this event loop: every 2 s during model
         # waits it made 360 of one turn's 644 journal calls (TAGGY-3575). While the model
         # thinks nothing writes, so the poll there is slower; a running command keeps 2 s, so a
         # lost lease still stops it before its next write.
-        interval = REVOCATION_POLL if getattr(self, '_phase', None) == 'model' else 2
-        if self.closed or time.monotonic() - self.last_check < interval:
+        if getattr(self, '_sender', None) is not None:
+            # The activity sender polls in the background; the agent only reads its verdict.
+            return self.revocation is not None
+        if self.closed or time.monotonic() - self.last_check < self._poll_interval():
             return False
+        return self._poll_revocation()
+
+    def _poll_interval(self):
+        return REVOCATION_POLL if getattr(self, '_phase', None) == 'model' else 2
+
+    def _poll_revocation(self):
+        """One lease heartbeat (or touch without a lease). True when the turn must stop."""
         self.last_check = time.monotonic()
         try:
             pending = next(iter(self._usage_pending.values()), None)

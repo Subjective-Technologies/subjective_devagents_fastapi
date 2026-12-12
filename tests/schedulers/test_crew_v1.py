@@ -223,3 +223,17 @@ def test_ship_is_verified_against_git(tmp_path):
     git('push', '-q', 'origin', 'HEAD:main', cwd=work)
     verdict, text = finish(turn, 'Shipped.', run)
     assert verdict == 'accept' and 'committed and pushed to main' in text
+
+
+def test_only_ship_pushes():
+    for stage in ('test', 'build'):   # Planner and Reviewer already refuse every write
+        turn = CrewTurn(stage)
+        for name, arguments in (('Bash', {'command': 'git -C site push origin HEAD:task/x'}),
+                                ('Bash', {'command': 'cd site && git push'}),
+                                ('PushWithCompanyCredential', {'repository': 'site'})):
+            assert 'CREW_PUSH_AT_SHIP' in (turn.before_tool(name, arguments) or ''), (stage, arguments)
+    assert 'Error' in CrewTurn('review').before_tool('Bash', {'command': 'git push'})
+    build = CrewTurn('build')
+    assert 'CREW_PUSH_AT_SHIP' not in (build.before_tool('Bash', {'command': 'git commit -m "push the fix"'}) or '')
+    assert 'CREW_PUSH_AT_SHIP' not in (build.before_tool('Bash', {'command': 'git log --oneline | grep push'}) or '')
+    assert CrewTurn('ship', publish='push').before_tool('Bash', {'command': 'git push origin HEAD:refs/heads/main'}) is None

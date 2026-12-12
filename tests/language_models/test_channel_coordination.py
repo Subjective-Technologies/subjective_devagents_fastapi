@@ -577,3 +577,28 @@ def test_background_pings_carry_usage_and_stop_before_finish(bound):
     calls = len(journal.calls)
     session.activity('Read')          # after the sender stopped: synchronous again
     assert journal.calls[calls:] and journal.calls[-1]['op'] == 'touch'
+
+
+def test_the_lease_heartbeat_runs_in_the_background_and_revocation_reaches_the_agent(bound, monkeypatch):
+    session, journal, identity = bound
+    session.tool('acquire', {'repository': identity.workspace, 'paths': ['.']})
+    original = session.call
+    heartbeats = []
+    def call(op, **data):
+        if op == 'heartbeat':
+            heartbeats.append(data)
+            if len(heartbeats) >= 2:
+                raise ModelError('LEASE_REVOKED', 'lease taken away')
+            return {}
+        return original(op, **data)
+    monkeypatch.setattr(session, 'call', call)
+    monkeypatch.setattr(session, '_poll_interval', lambda: 0.05)
+    session.last_check = 0
+    session.start_activity_sender()
+    began = time.monotonic()
+    assert session.revoked() is False and time.monotonic() - began < 0.05   # never waits on the journal
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not session.revoked():
+        time.sleep(0.01)
+    session.stop_activity_sender()
+    assert session.revoked() is True and session.revocation == 'LEASE_REVOKED' and len(heartbeats) >= 2

@@ -70,6 +70,15 @@ def marker(text: str, kind: str) -> str | None:
     return found[-1].lower() if found else None
 
 
+_GIT_PUSH = re.compile(r"\bgit\b[^|;&\n]*\spush\b")
+
+
+def _pushes(name: str, arguments: dict) -> bool:
+    if name == "PushWithCompanyCredential":
+        return True
+    return name == "Bash" and bool(_GIT_PUSH.search(str((arguments or {}).get("command") or "")))
+
+
 def is_test_path(path: str) -> bool:
     return bool(_TEST_PATH.search(str(path or "").replace("\\", "/")))
 
@@ -134,6 +143,11 @@ class CrewTurn:
                     "*_test.*, test_*). Describe the product change in your reply; the Builder makes it.")
         if self.stage == "ship" and name in {"Write", "Edit"}:
             return "Error: CREW_SHIP_ONLY: the change is reviewed; only commit and push it now."
+        if self.stage != "ship" and _pushes(name, arguments):
+            # Only Ship publishes, after the Reviewer approved, to main. A Builder told to "push the
+            # task branch" pushed one that never reached main (TAGGY-3579, 2026-12-12).
+            return ("Error: CREW_PUSH_AT_SHIP: pushing is the Ship stage, after the Reviewer approves, and it "
+                    "pushes to main. Finish your stage (commit if you like) and end with your HANDOFF line.")
         if self.ledger:
             return self.ledger.before_tool(name, arguments)
         return None
