@@ -52,8 +52,19 @@ def test_start_goes_to_the_first_role_present():
     # @Reviewer: that role's stage. An answer to a stage agent's question continues where it is.
     assert start(TEAM, addressed=('ai_review',)) == (Action.DISPATCH_AGENT, ('ai_review',), 'review')
     assert start(TEAM, active_agent='ai_test') == (Action.DISPATCH_AGENT, ('ai_test',), None)
+    assert start(TEAM, active_agent='ai_review', addressed=('ai_review',)) == (Action.DISPATCH_AGENT, ('ai_review',), None)
     with pytest.raises(SchedulerError):
         CrewV1().start(TaskRequest(agents, parameters={}))
+
+
+def test_a_person_naming_one_agent_moves_the_relay_to_it():
+    # TAGGY-3579: "@Coder Agent do what the code review agent said" went to the Reviewer again.
+    agents = (*TEAM.values(),)
+    start = lambda **kw: step(CrewV1().start(TaskRequest(agents, parameters=TEAM, **kw)))
+    assert start(active_agent='ai_review', addressed=('ai_build',)) == (Action.DISPATCH_AGENT, ('ai_build',), 'build')
+    # Two names, or a name outside the roster, leave the relay where it is.
+    assert start(active_agent='ai_review', addressed=('ai_build', 'ai_plan')) == (Action.DISPATCH_AGENT, ('ai_review',), None)
+    assert start(active_agent='ai_review', addressed=('ai_nobody',)) == (Action.DISPATCH_AGENT, ('ai_review',), None)
 
 
 def test_builder_is_required_and_must_be_in_the_chat():

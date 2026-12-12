@@ -96,17 +96,20 @@ class CrewV1:
 
     def start(self, request: TaskRequest) -> SchedulerDecision:
         parameters = request.parameters or {}
-        if request.active_agent:
+        addressed = tuple(agent for agent in request.addressed if agent in request.agents)
+        named = addressed[0] if len(request.addressed) == 1 and len(addressed) == 1 else None
+        if request.active_agent and named in (None, request.active_agent):
             if request.active_agent not in request.agents:
                 raise SchedulerError('SCHEDULER_AGENT_UNAVAILABLE', 'The current Crew agent is unavailable')
             # The task continues where it is (an answer to the stage agent's question).
             return SchedulerDecision(Action.DISPATCH_AGENT, (request.active_agent,))
-        addressed = tuple(agent for agent in request.addressed if agent in request.agents)
-        if len(request.addressed) == 1 and len(addressed) == 1:
-            agent = addressed[0]
+        if named:
+            # The person @mentioned one agent: it takes the task, at its own stage, even while
+            # the relay is with another agent ("@Coder Agent do what the code review agent said"
+            # went to the Reviewer again, TAGGY-3579, 2026-12-12).
             stage = next((stage for stage in ('plan', 'test', 'build', 'review')
-                          if parameters.get(SLOTS[stage]) == agent), 'build')
-            return SchedulerDecision(Action.DISPATCH_AGENT, (agent,), stage=stage)
+                          if parameters.get(SLOTS[stage]) == named), 'build')
+            return SchedulerDecision(Action.DISPATCH_AGENT, (named,), stage=stage)
         stage = self.first_stage(parameters, request.agents)
         if not stage:
             raise SchedulerError('SCHEDULER_PARAMETER_REQUIRED', 'Choose the Builder for Crew')
