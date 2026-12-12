@@ -888,7 +888,8 @@ async def api_llm_providers(refresh: bool = False) -> dict:
         if key == "ssh":
             return True
         if key in PROXY_ONLY_PROVIDERS:
-            return bool(os.environ.get("SUBJECTIVE_DEVAGENTS_LLM_PROXY_URL", "").strip() and proxy_default_model(key, models))
+            return bool(os.environ.get("SUBJECTIVE_DEVAGENTS_LLM_PROXY_URL", "").strip()
+                        and (proxy_default_model(key, models) or models.get(key)))
         return f"cli:{key}" in core().llm_service.backend.model.strategies
 
     from .language_models.catalog import proxy_models
@@ -902,7 +903,9 @@ async def api_llm_providers(refresh: bool = False) -> dict:
         "ok": True, "default": DEFAULT_PROVIDER, "modelError": model_error,
         "providers": [{"key": key, "label": provider["label"], "available": available(key),
                        "models": models.get(key, []),
-                       "defaultModel": proxy_default_model(key, models) or None}
+                       # An operator default the proxy stopped serving is no default.
+                       "defaultModel": (lambda default: default if default and (
+                           model_error or default in models.get(key, [])) else None)(proxy_default_model(key, models))}
                       for key, provider in WRITABLE_PROVIDERS.items()],
     }
 

@@ -101,7 +101,7 @@ def validate_model(provider: str, model: str) -> None:
         # the proxy has stopped serving) from an upstream that went away entirely — the
         # grouping below keys on owned_by, so a changed owner empties a provider silently.
         # Model ids are not secrets; the key and the proxy URL stay out of this.
-        raise ModelError("model_unavailable",
+        raise ModelError("model_not_served",
                          f"The inference proxy does not serve {provider} model {model}. "
                          + (f"It currently serves: {', '.join(available[:8])}." if available
                             else f"It currently lists no {provider} model at all, "

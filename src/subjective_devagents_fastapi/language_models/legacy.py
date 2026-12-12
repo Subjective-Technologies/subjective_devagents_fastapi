@@ -45,8 +45,20 @@ def proxy_default_model(provider: str, models: dict | None = None) -> str:
     return next(iter(models.get(provider, [])), "")
 
 
+def proxy_served_models(provider: str) -> list[str] | None:
+    """The models the inference proxy serves for a provider now, or None when it cannot tell."""
+    from .catalog import proxy_models
+    try:
+        return proxy_models().get(provider, [])
+    except ModelError:
+        return None
+
+
 def proxy_configured(provider: str) -> bool:
     """Whether the inference proxy is usable for this provider: URL, API key and a model.
+
+    A model is either the operator's default or any model the proxy serves for the provider:
+    no default has to be configured (a model id written at setup is retired sooner or later).
 
     The key belongs in this answer. Without it a DeepSeek chat was offered as "loaded",
     accepted a send with HTTP 200, and only then failed the turn with
@@ -54,7 +66,8 @@ def proxy_configured(provider: str) -> bool:
     """
     model_env = PROXY_MODEL_ENV.get(provider)
     return bool(model_env and os.environ.get(PROXY_URL_ENV, "").strip()
-                and os.environ.get(PROXY_KEY_ENV, "").strip() and proxy_default_model(provider))
+                and os.environ.get(PROXY_KEY_ENV, "").strip()
+                and (proxy_default_model(provider) or proxy_served_models(provider)))
 
 
 def proxy_credentials(identity: Identity) -> None:
@@ -83,7 +96,7 @@ def proxy_credentials(identity: Identity) -> None:
                          f"The inference proxy exposes no {identity.provider} model: its upstream "
                          f"{identity.provider} credential is missing.")
     if identity.model not in available[identity.provider]:
-        raise ModelError("model_unavailable",
+        raise ModelError("model_not_served",
                          f"The inference proxy does not serve {identity.model} for {identity.provider}.")
 
 
@@ -101,7 +114,7 @@ def proxy_default_served(identity: Identity) -> None:
     except ModelError:
         return
     if available and identity.model not in available:
-        raise ModelError("model_unavailable",
+        raise ModelError("model_not_served",
                          f"The default {identity.provider} model {identity.model} "
                          f"({PROXY_MODEL_ENV[identity.provider]}) is not served by the inference proxy. "
                          f"Pin a model on the agent or change the default to one it serves: "
@@ -203,6 +216,14 @@ class LegacyLanguageModel:
             from .catalog import validate_model
             validate_model(provider, selected_model)
         api_identity = proxy_identity(provider, username, workspace, home, selected_model)
+        if api_identity is None and os.environ.get(PROXY_URL_ENV, "").strip():
+            # The proxy serves this provider but nothing names a model (no saved model, no
+            # operator default): ask for one instead of falling back to a CLI login.
+            served = proxy_served_models(provider)
+            if served:
+                raise ModelError("model_required",
+                                 f"No {provider} model is chosen for this agent. Choose one of: "
+                                 f"{', '.join(served[-8:])}.")
         if api_identity is not None:
             if not selected_model:
                 proxy_default_served(api_identity)
@@ -231,7 +252,7 @@ class LegacyLanguageModel:
         try:
             identity = self.identity(conversation, execution_required=execution_required)
         except ModelError as error:
-            if error.code in {"authentication_required", "model_unavailable"}:
+            if error.code in {"authentication_required", "model_unavailable", "model_not_served", "model_required"}:
                 raise
             return
         proxy_credentials(identity)

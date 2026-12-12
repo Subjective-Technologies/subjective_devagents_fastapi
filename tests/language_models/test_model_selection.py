@@ -54,7 +54,7 @@ def test_discovery_groups_by_family_and_owner_and_excludes_media(monkeypatch):
     # distinguishable from a provider whose upstream stopped listing anything.
     with pytest.raises(ModelError, match='does not serve deepseek model gpt-unrelated') as refused:
         catalog.validate_model('deepseek', 'gpt-unrelated')
-    assert refused.value.code == 'model_unavailable'
+    assert refused.value.code == 'model_not_served'
     assert 'deepseek-chat' in str(refused.value)
     catalog.validate_model('claude', 'claude-other')
     with pytest.raises(ModelError, match='does not serve claude model gemini-test'):

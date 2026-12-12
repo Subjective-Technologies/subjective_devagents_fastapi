@@ -639,9 +639,30 @@ def agent_image_block(attachment) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{attachment.mime_type};base64,{encoded}"}}
 
 
+def model_gone(identity, refusals: int) -> bool:
+    """Whether a model refusal is final rather than one account lacking the model.
+
+    Final when the live proxy catalog no longer lists the model, or when it was refused on
+    three requests in a row: the proxy already rotates every request across all of its
+    accounts, so three refusals mean no account serves it. Holds for any provider and model;
+    nothing here names one."""
+    if refusals >= 3:
+        return True
+    from .legacy import PROXY_KEY_ENV
+    if getattr(identity, "api_key_env", "") != PROXY_KEY_ENV:
+        return False  # not served through the inference proxy: its catalog says nothing here
+    from .catalog import proxy_models
+    try:
+        served = proxy_models(force=True).get(identity.provider, [])
+    except ModelError:
+        return False
+    return bool(served) and identity.model not in served
+
+
 _CONTEXT_WORDS = ("prompt is too long", "context length", "context_length_exceeded", "maximum context",
                   "too many tokens", "input is too long", "context window", "request too large", "too large for the model")
-_MODEL_WORDS = ("supported api model names", "not supported", "unsupported model", "model_not_found",
+# "not_found" also covers Anthropic's retired model: 404 {"type": "not_found_error", "message": "model: <id>"}.
+_MODEL_WORDS = ("supported api model names", "not supported", "unsupported model", "not_found",
                 "does not exist", "not found", "unknown model", "invalid model")
 _QUOTA_WORDS = ("usage limit", "quota", "insufficient_quota", "billing", "credit balance", "exceeded your")
 
@@ -1510,6 +1531,11 @@ class ApiAgent(ModelStrategy):
                     emit("activity", {"text": "Model request went to an account without this model; retrying"})
                     emit("runtime_status", {"phase": "model"})
                     continue
+                if outcome.error_code == "model_unavailable" and model_gone(identity, attempt + 1):
+                    # Not a routing hiccup: the model is retired or refused by every account.
+                    # Retrying cannot help; the person picks another model for this agent.
+                    emit("activity", {"text": f"{identity.model} is no longer served by any connected account"})
+                    return ModelResult("failed", error_code="model_not_served")
                 if not coordination or outcome.status != 'timed_out' or attempt == 2 or deadline <= time.monotonic():
                     if coordination and outcome.status == 'timed_out' and deadline <= time.monotonic():
                         handoff = turn_limit_handoff()

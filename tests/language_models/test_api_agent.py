@@ -592,6 +592,9 @@ def test_provider_errors_say_what_the_operator_can_do(request_data, monkeypatch)
     assert http_error_code(502, "bad gateway") == "provider_error"
     assert http_error_code(400, "unsupported parameter") == "api_http_error"
     assert http_error_code(404, "no such route") == "api_http_error"
+    # Anthropic's answer for a retired model names only the model; the error type carries the verdict.
+    retired = '{"type":"error","error":{"type":"not_found_error","message":"model: claude-retired-20250101"}}'
+    assert http_error_code(404, retired) == "model_unavailable"
 
     monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
     with ScriptedProxy([(403, 0, {"error": {"message": "You've reached your 5-hour usage limit.", "type": "access_terminated_error"}})]) as proxy:
@@ -944,3 +947,16 @@ def test_turn_limit_without_a_successor_or_without_progress_still_times_out(requ
     result, events, _ = _fixed_deadline_turn(request_data, monkeypatch, successor=True, answers=0)
     assert result.error_code == 'model_request_timed_out'
     assert not any(kind == 'turn_limit_handoff' for kind, _ in events)
+
+
+def test_model_refused_on_every_try_ends_as_not_served_not_a_retryable_error(request_data, monkeypatch):
+    """Three refusals in a row: no connected account serves the model. Retrying the dispatch
+    cannot help, so the turn says so and the person picks another model for the agent."""
+    from types import SimpleNamespace
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    control = SimpleNamespace(context=lambda: 'test', revoked=lambda: False)
+    refusal = (400, 0, {'error': {'message': 'The requested model claude-x is not supported for this account'}})
+    with ScriptedProxy([refusal] * 3) as proxy:
+        request = replace(request_data, coordination=control, identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.error_code == 'model_not_served' and len(proxy.requests) == 3

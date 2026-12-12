@@ -31,7 +31,7 @@ def test_create_switch_and_reload_binding(client, models):
     assert read['conversation']['model'] == 'gpt-test-v2'
     rejected = client.post('/api/llm/set-model', json={'target': target, 'model': 'claude-test'})
     assert rejected.status_code == 422
-    assert rejected.json()['detail']['code'] == 'model_unavailable'
+    assert rejected.json()['detail']['code'] == 'model_not_served'
     assert client.get('/api/llm/conversation', params={'target': target}).json()['conversation']['model'] == 'gpt-test-v2'
 
 

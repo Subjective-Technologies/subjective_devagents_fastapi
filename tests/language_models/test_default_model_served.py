@@ -30,7 +30,7 @@ def default_identity():
 def test_retired_default_is_refused_with_its_env_and_alternatives(proxy):
     with pytest.raises(ModelError) as raised:
         legacy.proxy_default_served(default_identity())
-    assert raised.value.code == 'model_unavailable'
+    assert raised.value.code == 'model_not_served'
     message = str(raised.value)
     assert 'claude-sonnet-4-5-20250929' in message and 'SUBJECTIVE_DEVAGENTS_LLM_MODEL_CLAUDE' in message
     assert 'claude-sonnet-5-5' in message
@@ -46,3 +46,33 @@ def test_unreachable_catalog_is_not_grounds_to_refuse(proxy, monkeypatch):
         raise ModelError('model_catalog_unavailable', 'down')
     monkeypatch.setattr(catalog, 'proxy_models', down)
     legacy.proxy_default_served(default_identity())
+
+
+def test_a_provider_is_usable_without_any_default_model(proxy, monkeypatch):
+    """No model id has to be written at setup: the proxy's own list makes the provider usable."""
+    monkeypatch.delenv(legacy.PROXY_MODEL_ENV['claude'], raising=False)
+    assert legacy.proxy_configured('claude')
+    assert not legacy.proxy_configured('grok')  # the proxy serves no grok model here
+
+
+def test_no_saved_model_and_no_default_asks_for_a_model_instead_of_a_cli_login(proxy, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.delenv(legacy.PROXY_MODEL_ENV['claude'], raising=False)
+    backend = legacy.LegacyLanguageModel.__new__(legacy.LegacyLanguageModel)
+    backend.configured = False
+    backend.model = SimpleNamespace(identities=SimpleNamespace(register_legacy=lambda identity: None))
+    with pytest.raises(ModelError) as raised:
+        backend.identity({'provider': 'claude', 'model': '', 'workspace': str(tmp_path)})
+    assert raised.value.code == 'model_required' and 'claude-sonnet-5-5' in str(raised.value)
+
+
+def test_a_refusal_is_final_only_when_the_catalog_drops_the_model_or_every_try_was_refused(proxy, monkeypatch):
+    from types import SimpleNamespace
+    from subjective_devagents_fastapi.language_models import strategies
+    served = SimpleNamespace(provider='claude', model='claude-sonnet-5-5', api_key_env=legacy.PROXY_KEY_ENV)
+    retired = SimpleNamespace(provider='claude', model='claude-sonnet-4-5-20250929', api_key_env=legacy.PROXY_KEY_ENV)
+    elsewhere = SimpleNamespace(provider='claude', model='claude-sonnet-4-5-20250929', api_key_env='OTHER_KEY')
+    assert not strategies.model_gone(served, 1)          # one account lacked it: retry
+    assert strategies.model_gone(retired, 1)             # the live catalog no longer lists it
+    assert strategies.model_gone(served, 3)              # every rotated request refused it
+    assert not strategies.model_gone(elsewhere, 1)       # not a proxy identity: no catalog to ask
