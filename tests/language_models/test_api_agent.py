@@ -885,3 +885,62 @@ def test_provider_usage_reaches_activity_receipt_without_estimation(request_data
         result=ApiAgent().run(replace(request_data,identity=replace(request_data.identity,api_base_url=proxy.url)),lambda *event:events.append(event),lambda:False)
     receipt=[data for kind,data in events if kind=='model_usage' and data['status']=='completed'][0]
     assert result.status=='completed' and receipt['input_tokens']==100 and receipt['total_tokens']==150 and receipt['cache_read_tokens']==20
+
+
+def _fixed_deadline_turn(request_data, monkeypatch, *, successor, answers):
+    """A coordinated turn on a fixed 1000 s deadline whose model answers take 600 s each."""
+    from types import SimpleNamespace
+
+    from subjective_devagents_fastapi.language_models import strategies
+    from subjective_devagents_fastapi.schedulers.models import ExecutionPolicy
+
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    now = 0.0
+    monkeypatch.setattr(strategies, 'time', SimpleNamespace(monotonic=lambda: now))
+    calls = []
+
+    async def respond(_identity, _token, _messages, _tools, timeout, _cancelled):
+        nonlocal now
+        calls.append(timeout)
+        if len(calls) > answers:
+            now += timeout
+            return strategies.ModelResult("timed_out", error_code="timed_out")
+        now += 600
+        return {'tool_calls': [tool_call(str(len(calls)), 'Read', file_path=f'f{len(calls)}.py')]}, 'tool_calls', {}
+
+    events = []
+    control = SimpleNamespace(context=lambda: 'test', revoked=lambda: False, checkpoint=lambda *_: None,
+                              successor_available=successor,
+                              execution_policy=ExecutionPolicy(guard_coder_scoping=False, fixed_deadline=True))
+    agent = ApiAgent()
+    monkeypatch.setattr(agent, '_call', respond)
+    monkeypatch.setattr(agent, '_dispatch', lambda *_a, **_k: 'file body')
+    result = agent.run(replace(request_data, timeout=1000, coordination=control),
+                       lambda kind, data: events.append((kind, data)), lambda: False)
+    return result, events, calls
+
+
+def test_turn_limit_while_still_working_hands_off_to_a_successor(request_data, monkeypatch):
+    """TAGGY-3575 turn 84c8378e: 85 steady answers, then the fixed 1800 s deadline ended the turn
+    as "Model request timed out after retries" and the crew run failed. Out of time while
+    working is a handoff: the successor continues from the checkpoint."""
+    result, events, _ = _fixed_deadline_turn(request_data, monkeypatch, successor=True, answers=2)
+    assert result.status == 'failed' and result.error_code == 'context_handoff'
+    assert result.checkpoint is not None
+    assert any(kind == 'turn_limit_handoff' for kind, _ in events)
+
+
+def test_turn_limit_hands_off_when_the_last_model_call_is_squeezed_out(request_data, monkeypatch):
+    # One answer at 600 s; the following calls stall, and the last one gets only what is left of
+    # the 1000 s deadline and times out exactly there.
+    result, events, calls = _fixed_deadline_turn(request_data, monkeypatch, successor=True, answers=1)
+    assert result.error_code == 'context_handoff'
+    assert len(calls) >= 2 and calls[-1] < 400
+
+
+def test_turn_limit_without_a_successor_or_without_progress_still_times_out(request_data, monkeypatch):
+    result, _, _ = _fixed_deadline_turn(request_data, monkeypatch, successor=False, answers=2)
+    assert result.status == 'timed_out'
+    result, events, _ = _fixed_deadline_turn(request_data, monkeypatch, successor=True, answers=0)
+    assert result.error_code == 'model_request_timed_out'
+    assert not any(kind == 'turn_limit_handoff' for kind, _ in events)

@@ -44,6 +44,14 @@ def test_slug_is_readable_and_unique_per_task():
     assert task_workspace.slug({'channel_id': 'a'}).startswith('task-')
 
 
+def test_follow_up_revision_reuses_the_task_folder():
+    """A person's follow-up opens revision N+1 of the same task: same folder, so the work stays."""
+    first = task_workspace.slug({'channel_id': 'a', 'task_id': 'channel', 'task_revision': '1'}, 'TAGGY-3575 x')
+    follow = task_workspace.slug({'channel_id': 'a', 'task_id': 'channel', 'task_revision': '2'}, 'TAGGY-3575 y')
+    other = task_workspace.slug({'channel_id': 'a', 'task_id': 'other', 'task_revision': '1'}, 'TAGGY-3575 x')
+    assert first == follow != other
+
+
 def test_folder_and_nested_worktree_are_created_lazily(base):
     folder = task_workspace.create(base, 'taggy-1-abc')
     assert folder == base / '.worktrees' / 'taggy-1-abc'
@@ -180,6 +188,57 @@ def test_new_task_branch_starts_from_published_main(base, tmp_path):
     folder = task_workspace.create(base, 'taggy-8-abc')
     task_workspace.materialize(folder, 'services/svc')
     assert not (folder / 'services' / 'svc' / 'local.txt').exists()
+
+
+def _published_elsewhere(remote, svc, tmp_path, name):
+    other = other_clone(remote, tmp_path)
+    (other / name).write_text('later\n')
+    git(other, 'add', '.')
+    git(other, 'commit', '-qm', 'later work on main')
+    git(other, 'push', '-q', 'origin', 'main')
+    git(svc, 'fetch', '-q', 'origin')
+
+
+def test_reused_folder_with_unfinished_work_is_left_alone(base, tmp_path):
+    svc = base / 'services' / 'svc'
+    remote = with_remote(svc, tmp_path, 'svc')
+    folder = task_workspace.create(base, 'taggy-9-abc')
+    task_workspace.materialize(folder, 'services/svc/app.py')
+    tree = folder / 'services' / 'svc'
+    (tree / 'new_page.py').write_text('round one, not committed\n')
+    (tree / 'app.py').write_text('print(9)\n')
+    _published_elsewhere(remote, svc, tmp_path, 'later.txt')
+    head = git(tree, 'rev-parse', 'HEAD')
+
+    assert task_workspace.create(base, 'taggy-9-abc') == folder
+    assert git(tree, 'rev-parse', 'HEAD') == head
+    assert (tree / 'new_page.py').read_text() == 'round one, not committed\n'
+    assert (tree / 'app.py').read_text() == 'print(9)\n' and not (tree / 'later.txt').exists()
+
+    # Committed but unpublished work is kept too.
+    git(tree, 'add', '.')
+    git(tree, 'commit', '-qm', 'TAGGY-9 round one')
+    head = git(tree, 'rev-parse', 'HEAD')
+    assert task_workspace.catch_up(folder) == []
+    assert git(tree, 'rev-parse', 'HEAD') == head
+
+
+def test_reused_folder_whose_work_is_published_catches_up_with_main(base, tmp_path):
+    svc = base / 'services' / 'svc'
+    remote = with_remote(svc, tmp_path, 'svc')
+    with_remote(base, tmp_path, 'parent')
+    folder = task_workspace.create(base, 'taggy-10-abc')
+    task_workspace.materialize(folder, 'services/svc/app.py')
+    tree = folder / 'services' / 'svc'
+    (tree / 'app.py').write_text('print(10)\n')
+    git(tree, 'commit', '-qam', 'TAGGY-10 round one')
+    assert task_workspace.publish(folder)['problems'] == []
+    _published_elsewhere(remote, svc, tmp_path, 'later.txt')
+
+    assert task_workspace.create(base, 'taggy-10-abc') == folder
+    assert git(tree, 'rev-parse', 'HEAD') == git(svc, 'rev-parse', 'origin/main')
+    assert (tree / 'later.txt').read_text() == 'later\n' and (tree / 'app.py').read_text() == 'print(10)\n'
+    assert git(tree, 'branch', '--show-current') == 'task/taggy-10-abc'
 
 
 def _uninitialized_submodule(tmp_path):

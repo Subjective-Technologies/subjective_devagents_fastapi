@@ -1345,6 +1345,24 @@ class ApiAgent(ModelStrategy):
                                                         "planning_turns": 0, "files_modified": 0,
                                                         "checks_completed": 0})
 
+        def turn_limit_handoff():
+            """The fixed per-turn deadline ran out while the agent was still working.
+
+            TAGGY-3575 (2026-12-11, turn 84c8378e): a Crew Builder made 85 steady model calls,
+            then the 1800 s fixed deadline left 0.3 s for the next one. The turn ended as
+            "Model request timed out after retries" (MODEL_REQUEST_TIMEOUT), which read as a
+            provider fault and stopped the crew run. A turn that ran out of time while answers
+            kept coming is out of budget, not broken: hand the task to a successor briefed from
+            this turn's checkpoint (the same path as a context handoff, bounded by the Chat
+            API's successor chain limit). None when that does not apply."""
+            if not (coordination and not scoping and slowest_answer > 0
+                    and getattr(coordination, "successor_available", False)):
+                return None
+            emit("turn_limit_handoff", {"timeout_s": request.timeout, "rounds": progress.get("rounds", 0)})
+            emit("activity", {"text": f"Reached the {round(request.timeout / 60)}-minute turn limit while still "
+                                      f"working; the task continues in a new turn from this checkpoint"})
+            return ModelResult("failed", error_code="context_handoff")
+
         def scoping_limit():
             """SCOPING_LIMIT is terminal for this dispatch: checkpoint, then execute nothing more.
 
@@ -1394,7 +1412,8 @@ class ApiAgent(ModelStrategy):
                 return scoping_limit()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return scoping_limit() if scoping else ModelResult("timed_out", error_code="timed_out")
+                return scoping_limit() if scoping else (turn_limit_handoff()
+                                                        or ModelResult("timed_out", error_code="timed_out"))
             tokens = estimate_tokens(messages)
             level = budget.level(tokens)
             if level in {"compact", "handoff"} or (coordination and level == "checkpoint"):
@@ -1492,6 +1511,10 @@ class ApiAgent(ModelStrategy):
                     emit("runtime_status", {"phase": "model"})
                     continue
                 if not coordination or outcome.status != 'timed_out' or attempt == 2 or deadline <= time.monotonic():
+                    if coordination and outcome.status == 'timed_out' and deadline <= time.monotonic():
+                        handoff = turn_limit_handoff()
+                        if handoff:
+                            return handoff
                     if coordination and outcome.status == 'timed_out':
                         return ModelResult('timed_out', 'Model request timed out after retries. Earlier tool calls were not repeated.', error_code='model_request_timed_out')
                     return outcome
@@ -1564,7 +1587,8 @@ class ApiAgent(ModelStrategy):
                     return ModelResult("cancelled", error_code="cancelled_mid_tool")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return scoping_limit() if scoping else ModelResult("timed_out", error_code="timed_out")
+                    return scoping_limit() if scoping else (turn_limit_handoff()
+                                                            or ModelResult("timed_out", error_code="timed_out"))
                 name = (call.get("function") or {}).get("name") or ""
                 if hooks:
                     try:

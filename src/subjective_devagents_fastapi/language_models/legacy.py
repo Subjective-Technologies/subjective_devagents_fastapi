@@ -87,6 +87,27 @@ def proxy_credentials(identity: Identity) -> None:
                          f"The inference proxy does not serve {identity.model} for {identity.provider}.")
 
 
+def proxy_default_served(identity: Identity) -> None:
+    """Refuse an agent with no pinned model when the provider's default is not served.
+
+    A pinned model is checked by validate_model; the per-provider default env was taken on
+    trust. When the upstream retired it (claude-sonnet-4-5-20250929 in December 2026), every
+    agent without a pinned model failed its first model call with a bare api_http_error.
+    Name the default, its env and what the proxy serves instead. An unreachable catalog
+    proves nothing and is not grounds to refuse; the turn reports it."""
+    from .catalog import proxy_models
+    try:
+        available = proxy_models().get(identity.provider, [])
+    except ModelError:
+        return
+    if available and identity.model not in available:
+        raise ModelError("model_unavailable",
+                         f"The default {identity.provider} model {identity.model} "
+                         f"({PROXY_MODEL_ENV[identity.provider]}) is not served by the inference proxy. "
+                         f"Pin a model on the agent or change the default to one it serves: "
+                         f"{', '.join(available[-8:])}.")
+
+
 EXECUTION_STRATEGIES = frozenset({"cli", "api_agent"})
 
 
@@ -183,6 +204,8 @@ class LegacyLanguageModel:
             validate_model(provider, selected_model)
         api_identity = proxy_identity(provider, username, workspace, home, selected_model)
         if api_identity is not None:
+            if not selected_model:
+                proxy_default_served(api_identity)
             self.model.identities.register_legacy(api_identity)
             return api_identity
         if provider in PROXY_ONLY_PROVIDERS:

@@ -39,8 +39,13 @@ def enabled() -> bool:
 
 
 def slug(binding: dict, assignment: str = '') -> str:
-    """Readable and unique per channel task revision: taggy-3532-1a2b3c or task-1a2b3c4d."""
-    material = '\x1f'.join(str(binding.get(k) or '') for k in ('channel_id', 'task_id', 'task_revision'))
+    """Readable and unique per channel task: taggy-3532-1a2b3c or task-1a2b3c4d.
+
+    The task revision is left out on purpose. A person's follow-up after a round ends opens
+    revision N+1 of the same task; it must find the files round N left (uncommitted work
+    included) instead of a fresh checkout of main. create() brings a clean, fully published
+    folder up to the main line, so a later revision never starts from stale code."""
+    material = '\x1f'.join(str(binding.get(k) or '') for k in ('channel_id', 'task_id'))
     digest = hashlib.sha256(material.encode()).hexdigest()
     found = _TAGGY.search(assignment or '')
     return f'taggy-{found.group(1)}-{digest[:6]}' if found else f'task-{digest[:8]}'
@@ -97,6 +102,7 @@ def create(base: str | Path, name: str) -> Path:
     base = Path(base).resolve()
     folder = base / FOLDER / name
     if (folder / '.git').exists():
+        catch_up(folder)
         return folder
     (base / FOLDER).mkdir(exist_ok=True)
     _exclude(base, f'/{FOLDER}/')
@@ -243,6 +249,34 @@ def _trees(folder: Path) -> list[Path]:
 def _mainline(tree: Path) -> str:
     code, upstream, _ = _git(tree, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', 'origin/HEAD', timeout=10)
     return upstream if code == 0 and upstream.startswith('origin/') else 'origin/main'
+
+
+def catch_up(folder: str | Path) -> list[str]:
+    """Fast-forward each worktree of a reused task folder that holds no work of its own.
+
+    A worktree is moved to its main line only when it has no uncommitted changes and every
+    commit on its task branch is already in that main line (published). A worktree with
+    unfinished work is left exactly as it is, so the next round continues it. Never resets,
+    never discards. Uses the local origin refs (the shared checkout and every push keep them
+    current); returns the worktrees that moved."""
+    moved = []
+    for tree in _trees(Path(folder)):
+        code, status, _ = _git(tree, 'status', '--porcelain', '--ignore-submodules=all', timeout=60)
+        if code or status:
+            continue
+        mainline = _mainline(tree)
+        code, _, _ = _git(tree, 'rev-parse', '--verify', '--quiet', mainline, timeout=10)
+        if code:
+            continue
+        code, ahead, _ = _git(tree, 'rev-list', '--count', f'{mainline}..HEAD', timeout=30)
+        if code or ahead != '0':
+            continue
+        code, behind, _ = _git(tree, 'rev-list', '--count', f'HEAD..{mainline}', timeout=30)
+        if code or behind in {'', '0'}:
+            continue
+        if _git(tree, 'merge', '--ff-only', '-q', mainline, timeout=300)[0] == 0:
+            moved.append(str(tree))
+    return moved
 
 
 def publish(folder: str | Path) -> dict:
