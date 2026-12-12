@@ -16,16 +16,17 @@ from subjective_devagents_fastapi.schedulers.selector import select
 from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
 
 
-def test_registered_beside_the_others_without_becoming_default(monkeypatch):
-    for name in ('COLLABORATION_EXECUTION_MODE', 'COLLABORATION_DEFAULT_SCHEDULER', 'COLLABORATION_DISABLED_SCHEDULERS'):
+def test_registered_beside_the_others_and_the_default_since_2026_12_12(monkeypatch):
+    for name in ('COLLABORATION_EXECUTION_MODE', 'COLLABORATION_DEFAULT_SCHEDULER', 'COLLABORATION_DISABLED_SCHEDULERS',
+                 'COLLABORATION_RETIRED_SCHEDULERS'):
         monkeypatch.delenv(name, raising=False)
     registry = configured_registry()
     entries = {entry.id: entry for entry in registry.list()}
     assert set(entries) == {'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1', 'crew_v1'}
     assert entries['ledger_v1'].display_name == 'Plan, Build, Verify'
-    assert not entries['ledger_v1'].is_default and entries['legacy_multi_agent'].is_default
-    # Without a preference the existing default still plans the task.
-    assert select(registry, TaskRequest(('ai_a', 'ai_b'))).metadata.id == 'legacy_multi_agent'
+    assert entries['ledger_v1'].is_default and not entries['legacy_multi_agent'].is_default
+    # Without a preference Plan, Build, Verify plans the task.
+    assert select(registry, TaskRequest(('ai_a', 'ai_b'))).metadata.id == 'ledger_v1'
     assert 'ledger_v1' in {entry['id'] for entry in catalog()['schedulers']}
 
 

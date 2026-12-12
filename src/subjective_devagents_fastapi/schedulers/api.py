@@ -106,11 +106,16 @@ def plan(body: PlanRequest):
         unbound_agents=tuple(agent for agent in body.unbound_agents if agent in agents),
         coder_agents=tuple(agent for agent in body.coder_agents if agent in agents),
     )
+    registry = configured_registry()
     try:
-        scheduler = select(configured_registry(), request, pinned=body.pinned, preference=body.preference)
+        scheduler = select(registry, request, pinned=body.pinned, preference=body.preference)
         parameters = validate_parameters(scheduler.metadata, body.parameters, request)
         decision = scheduler.start(replace(request, parameters=parameters))
     except SchedulerError as error:
         return JSONResponse(status_code=409, content={'error': error.code, 'message': str(error)})
     return {'scheduler': asdict(scheduler.metadata.pin), 'decision': asdict(decision),
-            'structured_outcomes': not scheduler.execution_policy.parse_legacy_reply, 'parameters': parameters}
+            'structured_outcomes': not scheduler.execution_policy.parse_legacy_reply, 'parameters': parameters,
+            **({'retired_preference': {
+                'id': body.preference, 'name': next((entry.display_name for entry in registry.list()
+                                                     if entry.id == body.preference), body.preference),
+                'replacement': scheduler.metadata.display_name}} if body.preference in registry.retired else {})}

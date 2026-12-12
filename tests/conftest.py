@@ -97,6 +97,16 @@ def make_turn(connection: sqlite3.Connection, conversation_id: str, session_id: 
 
 
 @pytest.fixture(autouse=True)
+def retired_strategies_still_testable(monkeypatch):
+    """Legacy multi-agent, Single owner and Direct LLM are retired in production (no longer offered,
+    Plan, Build, Verify is the default) but their code still runs tasks pinned to them, so their
+    tests keep the earlier catalogue. tests/schedulers/test_retired_strategies.py covers production."""
+    monkeypatch.setenv("COLLABORATION_RETIRED_SCHEDULERS", "")
+    if "COLLABORATION_DEFAULT_SCHEDULER" not in __import__("os").environ:
+        monkeypatch.setenv("COLLABORATION_DEFAULT_SCHEDULER", "legacy_multi_agent")
+
+
+@pytest.fixture(autouse=True)
 def explicit_test_auth_mode(monkeypatch):
     """Credential-free unit fixtures opt into development mode, never production."""
     monkeypatch.setenv("SUBJECTIVE_DEVAGENTS_AUTH_MODE", "development")

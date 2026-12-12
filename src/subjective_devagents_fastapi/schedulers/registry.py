@@ -9,14 +9,19 @@ from .models import SchedulerError, SchedulerMetadata, SchedulerPin, TaskRequest
 class SchedulerRegistry:
     def __init__(self):
         self._entries: dict[SchedulerPin, tuple[Scheduler, SchedulerMetadata]] = {}
+        # Still runs the tasks pinned to it, never offered or chosen for new work.
+        self.retired: set[str] = set()
 
-    def register(self, scheduler: Scheduler, *, enabled: bool = True, default: bool = False) -> None:
+    def register(self, scheduler: Scheduler, *, enabled: bool = True, default: bool = False,
+                 retired: bool = False) -> None:
         metadata = replace(scheduler.metadata, enabled=enabled, is_default=default)
         if not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', metadata.id) or not re.fullmatch(r'\d+\.\d+\.\d+', metadata.version):
             raise ValueError('Scheduler ID or version is invalid')
         if metadata.pin in self._entries:
             raise ValueError(f'Duplicate scheduler registration: {metadata.id}@{metadata.version}')
         self._entries[metadata.pin] = scheduler, metadata
+        if retired:
+            self.retired.add(metadata.id)
 
     @staticmethod
     def _version(metadata: SchedulerMetadata) -> tuple[int, ...]:
@@ -31,6 +36,8 @@ class SchedulerRegistry:
     def candidates(self, request: TaskRequest | None = None) -> tuple[SchedulerMetadata, ...]:
         current: dict[str, SchedulerMetadata] = {}
         for metadata in self.list(enabled_only=True):
+            if metadata.id in self.retired:
+                continue
             if request is None or self._entries[metadata.pin][0].compatible(request):
                 current[metadata.id] = metadata
         return tuple(current.values())
