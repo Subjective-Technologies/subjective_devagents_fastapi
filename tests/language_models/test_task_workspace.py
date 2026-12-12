@@ -190,6 +190,17 @@ def test_new_task_branch_starts_from_published_main(base, tmp_path):
     assert not (folder / 'services' / 'svc' / 'local.txt').exists()
 
 
+def test_follow_up_continues_in_the_folder_an_earlier_revision_left(base):
+    """Folders made before the per-task name are keyed per revision; a follow-up finds the latest."""
+    binding = {'channel_id': 'c', 'task_id': 'channel', 'task_revision': '4'}
+    assert task_workspace.folder_name(base, binding, 'TAGGY-3575 x') == task_workspace.slug(binding, 'TAGGY-3575 x')
+    older = task_workspace.create(base, task_workspace._legacy_slug(binding, 'TAGGY-3575 x', '2'))
+    latest = task_workspace.create(base, task_workspace._legacy_slug(binding, 'TAGGY-3575 x', '3'))
+    assert task_workspace.folder_name(base, binding, 'TAGGY-3575 x') == latest.name != older.name
+    current = task_workspace.create(base, task_workspace.slug(binding, 'TAGGY-3575 x'))
+    assert task_workspace.folder_name(base, binding, 'TAGGY-3575 x') == current.name
+
+
 def _published_elsewhere(remote, svc, tmp_path, name):
     other = other_clone(remote, tmp_path)
     (other / name).write_text('later\n')

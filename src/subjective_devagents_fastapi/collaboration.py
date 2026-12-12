@@ -155,8 +155,8 @@ def _execute_approved(service, job):
         editor_request_id = execution.get('editor_request_id')
         if not editor_request_id and not job.get('workspace') and task_workspace.enabled():
             # A new task gets its own folder; start() records it and later dispatches are pinned there.
-            workspace = str(task_workspace.create(base_workspace, task_workspace.slug(
-                binding, str(execution.get('prompt') or ''))))
+            workspace = str(task_workspace.create(base_workspace, task_workspace.folder_name(
+                base_workspace, binding, str(execution.get('prompt') or ''))))
         if workspace != identity.workspace:
             identifier = 'task-' + hashlib.sha256(f'{identity.id}\x1f{workspace}'.encode()).hexdigest()[:40]
             identity = replace(identity, id=identifier, workspace=workspace)

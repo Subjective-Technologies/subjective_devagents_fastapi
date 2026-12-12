@@ -51,6 +51,32 @@ def slug(binding: dict, assignment: str = '') -> str:
     return f'taggy-{found.group(1)}-{digest[:6]}' if found else f'task-{digest[:8]}'
 
 
+def _legacy_slug(binding: dict, assignment: str, revision: str) -> str:
+    """The name a folder had before 00ce204, when it was keyed per task revision."""
+    material = '\x1f'.join(str(v or '') for v in (binding.get('channel_id'), binding.get('task_id'), revision))
+    digest = hashlib.sha256(material.encode()).hexdigest()
+    found = _TAGGY.search(assignment or '')
+    return f'taggy-{found.group(1)}-{digest[:6]}' if found else f'task-{digest[:8]}'
+
+
+def folder_name(base: str | Path, binding: dict, assignment: str = '') -> str:
+    """The task's folder name: slug(), or the folder an earlier revision of the same task left.
+
+    Folders made before the per-task name hold work (uncommitted included) under a
+    per-revision name. A follow-up continues in the latest of them instead of starting over."""
+    name = slug(binding, assignment)
+    root = Path(base) / FOLDER
+    if (root / name / '.git').exists():
+        return name
+    revision = str(binding.get('task_revision') or '')
+    if revision.isdigit():
+        for previous in range(int(revision), 0, -1):
+            legacy = _legacy_slug(binding, assignment, str(previous))
+            if (root / legacy / '.git').exists():
+                return legacy
+    return name
+
+
 def branch_for(folder: Path) -> str:
     return 'task/' + Path(folder).name
 
