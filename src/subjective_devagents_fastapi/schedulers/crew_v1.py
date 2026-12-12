@@ -145,6 +145,12 @@ class CrewV1:
 
         if stage == 'plan':
             wanted = marker(result.reply, 'HANDOFF')
+            if wanted == 'review':
+                # The work is built and the person only asked to finish or publish it: "commit push
+                # deploy all" became a new plan and another review loop (TAGGY-3575, 2026-12-12).
+                if slot('reviewer'):
+                    return to('review', slot('reviewer'), 'The change is already built; review it so it can ship.')
+                return after_review()
             if wanted != 'build' and slot('tester'):
                 return to('test', slot('tester'), 'The Planner wrote the spec; write the tests first.')
             return to('build', builder, 'The Planner wrote the spec; build it.')

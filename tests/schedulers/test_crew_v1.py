@@ -96,6 +96,24 @@ def test_shortcuts_and_the_way_back_to_the_planner():
     assert step(crew.on_outcome(outcome('build', 'ai_build', 'Wrong file.\nHANDOFF: plan'))) == (Action.HANDOFF, ('ai_plan',), 'plan')
 
 
+def test_a_finished_change_goes_from_the_planner_straight_to_review_and_ship():
+    # "commit push deploy all" on built work became a new plan and another review loop.
+    crew = CrewV1()
+    assert step(crew.on_outcome(outcome('plan', 'ai_plan', 'Already built.\nHANDOFF: review', publish='push'))) == (
+        Action.HANDOFF, ('ai_review',), 'review')
+    no_reviewer = ExecutionOutcome('completed', reply='HANDOFF: review', assignment=Assignment(
+        'ai_plan', None, ROSTER, stage='plan',
+        parameters=tuple(sorted({**TEAM, 'reviewer': '', 'publish': 'push'}.items()))))
+    assert step(crew.on_outcome(no_reviewer)) == (Action.HANDOFF, ('ai_build',), 'ship')
+    assert 'HANDOFF: review' in CrewTurn('plan').system()
+    assert finish(CrewTurn('plan'), 'Built.\nHANDOFF: review') == ('accept', 'Built.\nHANDOFF: review')
+
+
+def test_the_reviewer_sends_back_only_real_defects_and_converges():
+    system = CrewTurn('review').system()
+    assert 'notes after `VERDICT: APPROVE`' in system and 'From round 2 of the REVIEW stage' in system
+
+
 def test_failures_questions_and_restarts_keep_their_meaning():
     crew = CrewV1()
     assert crew.on_outcome(outcome('build', 'ai_build', status='failed')).action == Action.FAIL_TASK

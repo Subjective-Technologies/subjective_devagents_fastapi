@@ -23,7 +23,9 @@ STAGE_SYSTEM = {
         "the team can execute: Goal; Acceptance criteria, numbered, each with a check command that exits 0 "
         "only when it holds (the project's own tests or a precise assertion, run from the workspace); Files "
         "to change and why; Risks. If only the person can decide something that blocks the plan, use AskUser. "
-        "End with one line: `HANDOFF: test` (new tests first) or `HANDOFF: build` (too small for new tests)."),
+        "End with one line: `HANDOFF: test` (new tests first) or `HANDOFF: build` (too small for new tests). "
+        "When the change is already built in the workspace and the person only asks to finish or publish it "
+        "(commit, push, deploy), do not plan new work: end with `HANDOFF: review`."),
     "test": (
         "Crew stage TEST: you are the Tester. Turn the Planner's acceptance criteria into automated tests in "
         "the project's own framework and test folders. Change only test files. Run them and confirm each "
@@ -38,7 +40,11 @@ STAGE_SYSTEM = {
     "review": (
         "Crew stage REVIEW: you are the Reviewer. Do not change any file. Read the whole diff of the task's "
         "repositories (`git diff`, `git status` in each, including new files) against the Planner's spec, run "
-        "the tests, and look for bugs, unmet criteria, weakened tests and security problems. End with exactly "
+        "the tests, and look for bugs, unmet criteria, weakened tests and security problems. Send the task back "
+        "only for those, in what the task asked for. Hardening ideas, extra test cases, style and edge cases "
+        "outside the request are notes after `VERDICT: APPROVE`, not changes. From round 2 of the REVIEW stage "
+        "on (your assignment says the round), check that your earlier points were fixed and approve unless a fix "
+        "broke something or one of them is still open; raise nothing new of lesser weight. End with exactly "
         "one line: `VERDICT: APPROVE`, or a numbered list of concrete changes followed by `VERDICT: CHANGES`."),
     "ship": (
         "Crew stage SHIP: the Reviewer approved. Do not change code now. Publish the reviewed change: commit "
@@ -48,7 +54,7 @@ STAGE_SYSTEM = {
 }
 
 MARKERS = {
-    "plan": ("HANDOFF", ("test", "build")),
+    "plan": ("HANDOFF", ("test", "build", "review")),
     "review": ("VERDICT", ("approve", "changes")),
 }
 _TEST_PATH = re.compile(
@@ -95,6 +101,9 @@ class CrewTurn:
             from .ledger_turn import LedgerTurn
             # Publishing is its own stage, after the review.
             self.ledger = LedgerTurn(workspace=workspace, publish="off")
+            # The footer says what the chat's Publish setting does next, not "Publish is off" (it
+            # said that on chats set to push, TAGGY-3575, 2026-12-12).
+            self.ledger.publish_after_review = self.publish
 
     def tools(self) -> dict:
         return self.ledger.tools() if self.ledger else {}

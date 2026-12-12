@@ -520,3 +520,60 @@ def test_revocation_is_polled_less_often_while_the_model_thinks(bound, monkeypat
     session._phase = 'tool'
     clock[0] += 2.5
     assert not session.revoked() and len(calls) == 2
+
+
+def test_background_pings_never_make_the_agent_wait(bound, monkeypatch):
+    # 2026-12-12: each ping was a ~2 s round trip on the agent's thread, half of every turn.
+    import threading
+    session, journal, _ = bound
+    original = session.call
+    release, sent = threading.Event(), []
+    def slow(op, **data):
+        if op == 'touch':
+            release.wait(5)
+            sent.append(data)
+            return {}
+        return original(op, **data)
+    monkeypatch.setattr(session, 'call', slow)
+    session.start_activity_sender()
+    began = time.monotonic()
+    for index in range(20):
+        session.activity('Bash', phase='tool', detail=f'step {index}', call_id=f'c{index}')
+    assert time.monotonic() - began < 0.5
+    release.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (not sent or sent[-1].get('tool_call_id') != 'c19'):
+        time.sleep(0.01)
+    session.stop_activity_sender()
+    # Waiting pings coalesce: the journal gets the latest state, not a queue of 20 round trips.
+    assert sent[-1]['tool_call_id'] == 'c19' and len(sent) < 20
+
+
+def test_a_revocation_seen_in_the_background_stops_the_turn(bound, monkeypatch):
+    session, journal, _ = bound
+    def revoked(*_args, **_kwargs): raise ModelError('invalid_service_identity', 'revoked')
+    monkeypatch.setattr(session, 'call', revoked)
+    session.start_activity_sender()
+    session.activity('Read')
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and session._sender_error is None:
+        time.sleep(0.01)
+    with pytest.raises(ModelError, match='revoked'):
+        session.activity('Read')
+    session.stop_activity_sender()
+
+
+def test_background_pings_carry_usage_and_stop_before_finish(bound):
+    session, journal, _ = bound
+    session.start_activity_sender()
+    usage = {'id': 'r1', 'model': 'm', 'status': 'completed', 'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2}
+    session.activity(usage=usage)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and session._usage_pending:
+        time.sleep(0.01)
+    session.stop_activity_sender()
+    assert not session._usage_pending
+    assert any(call.get('model_usage') == usage for call in journal.calls if call['op'] == 'touch')
+    calls = len(journal.calls)
+    session.activity('Read')          # after the sender stopped: synchronous again
+    assert journal.calls[calls:] and journal.calls[-1]['op'] == 'touch'

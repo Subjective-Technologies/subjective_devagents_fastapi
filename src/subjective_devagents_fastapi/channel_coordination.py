@@ -14,6 +14,7 @@ import shlex
 import socket
 import subprocess
 from pathlib import Path
+import threading
 import time
 import httpx
 from .language_models.contracts import ModelError
@@ -476,6 +477,7 @@ CALL_BACKOFF = tuple(float(x) for x in os.environ.get('COORDINATION_CALL_BACKOFF
 CALL_TIMEOUT = _seconds('COORDINATION_CALL_TIMEOUT', 12)
 # Liveness pings tolerate outages through UNREACHABLE_GRACE instead of blocking a tool loop.
 _NO_RETRY = {'touch', 'heartbeat'}
+_STATS_LOCK = threading.Lock()
 REVOCATION_POLL = max(1.0, float(os.environ.get('COORDINATION_REVOCATION_POLL', '10') or 10))
 # Bytes of journal state a worker sees (system prompt and snapshot tool), whatever the channel's age.
 CONTEXT_STATE_LIMIT = int(os.environ.get('COORDINATION_CONTEXT_STATE_LIMIT', '8000'))
@@ -604,9 +606,10 @@ class ChannelSession:
         try:
             return self._call_with_retry(op, **data)
         finally:
-            entry = stats.setdefault(op, [0, 0.0])
-            entry[0] += 1
-            entry[1] += time.monotonic() - began
+            with _STATS_LOCK:   # the activity sender calls from its own thread
+                entry = stats.setdefault(op, [0, 0.0])
+                entry[0] += 1
+                entry[1] += time.monotonic() - began
 
     def _call_with_retry(self, op, **data):
         delays = () if op in _NO_RETRY or self._is_stopping() else CALL_BACKOFF
@@ -772,33 +775,93 @@ class ChannelSession:
         phase = phase or ('working' if tool else None)
         if phase:
             self._phase = phase
+        sender = getattr(self, '_sender', None)
+        if sender is not None:
+            # What the background sender met on an earlier ping stops the turn here, as a
+            # synchronous ping would have (a revoked identity, an outage past the grace).
+            error, self._sender_error = self._sender_error, None
+            if error is not None:
+                raise error
         now = time.monotonic()
         if tool or phase or usage or now - self._last_touch >= self.heartbeat_interval:
-            try:
-                from .activity_preview import safe_tool_detail
-                payload = {'tool': tool} if tool else {}
-                if phase in {'model', 'tool', 'working'}:
-                    payload['progress_phase'] = phase
-                if detail is not None:
-                    payload['tool_detail'] = safe_tool_detail(detail, command=tool == 'Bash')
-                if isinstance(call_id, str):
-                    payload['tool_call_id'] = call_id[:128]
-                pending = next(iter(self._usage_pending.values()), None)
-                if pending:
-                    payload['model_usage'] = pending
-                self.call('touch', **payload)
-                if pending and self._usage_pending.get(pending['id']) == pending:
-                    self._usage_pending.pop(pending['id'], None)
-            except ModelError as error:
-                if error.code != 'coordination_unavailable':
-                    raise
-                self._unreachable_since = self._unreachable_since or now
-                if now - self._unreachable_since >= UNREACHABLE_GRACE:
-                    raise
-                # Observation can continue briefly; guard() still fences every write.
-                return
-            self._unreachable_since = None
+            from .activity_preview import safe_tool_detail
+            payload = {'tool': tool} if tool else {}
+            if phase in {'model', 'tool', 'working'}:
+                payload['progress_phase'] = phase
+            if detail is not None:
+                payload['tool_detail'] = safe_tool_detail(detail, command=tool == 'Bash')
+            if isinstance(call_id, str):
+                payload['tool_call_id'] = call_id[:128]
             self._last_touch = now
+            if sender is not None:
+                # Latest wins: a ping still waiting is replaced, so a slow journal never queues up.
+                self._sender_next = payload
+                self._sender_wake.set()
+                return
+            self._send_touch(payload)
+
+    def _send_touch(self, payload):
+        """One progress ping with the oldest unbilled usage receipt. Raises only what stops a turn."""
+        now = time.monotonic()
+        try:
+            pending = next(iter(self._usage_pending.values()), None)
+            if pending:
+                payload = {**payload, 'model_usage': pending}
+            self.call('touch', **payload)
+            if pending and self._usage_pending.get(pending['id']) == pending:
+                self._usage_pending.pop(pending['id'], None)
+        except ModelError as error:
+            if error.code != 'coordination_unavailable':
+                raise
+            self._unreachable_since = self._unreachable_since or now
+            if now - self._unreachable_since >= UNREACHABLE_GRACE:
+                raise
+            # Observation can continue briefly; guard() still fences every write.
+            return
+        self._unreachable_since = None
+
+    def start_activity_sender(self):
+        """Send progress pings from a background thread, so the agent never waits for one.
+
+        Each ping was a synchronous journal round trip on the agent's own thread: about 2 s, a
+        few per model call and tool call, half of every turn (2026-12-12: 371 pings, 12 minutes
+        of a 27-minute turn; turns ran into the 30-minute context handoff). Writes stay fenced
+        by guard() on the agent's thread; only progress and usage receipts move here."""
+        if getattr(self, '_sender', None) is not None:
+            return
+        self._sender_next = None
+        self._sender_error = None
+        self._sender_stop = False
+        self._sender_wake = threading.Event()
+        self._sender = threading.Thread(target=self._send_loop, name='coordination-activity', daemon=True)
+        self._sender.start()
+
+    def stop_activity_sender(self, timeout=5.0):
+        """Stop the sender before finish(): no ping may follow the outcome. Usage receipts that
+        were not sent travel with the finish receipt (completion_payload)."""
+        sender = getattr(self, '_sender', None)
+        if sender is None:
+            return
+        self._sender_stop = True
+        self._sender_wake.set()
+        sender.join(timeout)
+        self._sender = None
+        self._sender_next = None
+
+    def _send_loop(self):
+        while not self._sender_stop:
+            self._sender_wake.wait(1.0)
+            self._sender_wake.clear()
+            while not self._sender_stop and self.can_execute():
+                payload, self._sender_next = self._sender_next, None
+                if payload is None:
+                    break
+                try:
+                    self._send_touch(payload)
+                except ModelError as error:
+                    self._sender_error = error
+                except Exception:  # noqa: BLE001 - a progress ping never kills the runtime
+                    log.exception('Coordination activity ping failed channel=%s', self.binding['channel_id'])
 
     def start(self, identity, version, agent_role=None):
         self.identity = identity

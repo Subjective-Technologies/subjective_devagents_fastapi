@@ -260,6 +260,9 @@ class LanguageModel:
                 # the task: the session stops retrying and reports service_restarted.
                 coordination.stopping = self._stopping.is_set
                 coordination.worker_started()
+                if hasattr(coordination, "start_activity_sender") and os.environ.get(
+                        "COORDINATION_ASYNC_ACTIVITY", "1") != "0":
+                    coordination.start_activity_sender()
             identity = Identity(**turn["identity"])
             history = tuple(Message(**item) for item in self.store.conversation(turn["conversation_id"])["messages"])
             request = ModelRequest(identifier, identity, turn["prompt"], history, turn["session_id"], turn["timeout"],
@@ -292,6 +295,8 @@ class LanguageModel:
             # The strategy may have started work. Preserve uncertainty; do not retry.
             log.error("LanguageModel worker exception turn_id=%s exception_type=%s", identifier, type(error).__name__)
             result = ModelResult("interrupted", error_code="worker_exception")
+        if coordination is not None and hasattr(coordination, "stop_activity_sender"):
+            coordination.stop_activity_sender()
         if self._stopping.is_set() and result.status not in {"completed", "blocked"}:
             # Shutdown, not an operator stop and not a verdict on the task: the logical task
             # continues in a successor (simple_v1 and the journal both resume

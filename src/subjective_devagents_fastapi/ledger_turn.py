@@ -484,13 +484,23 @@ class LedgerTurn:
             lines.append(note)
         for key, (ok, output) in self.published.items():
             lines.append(f"- [{'pass' if ok else 'FAIL'}] {key}: " + _tail(output, 600).strip().replace("\n", "; "))
+        later = getattr(self, "publish_after_review", "off")
         if self.publish == "off" and self.wrote and self.unpublished_state != "unchanged":
             # Footer lines state what git shows, not only the setting: after an asked-for commit
-            # and push it still said "left uncommitted" (TAGGY-3557, 2026-12-10).
-            lines.append({
-                "committed": "Publish is off for this chat; the changes were committed on request (not pushed).",
-                "pushed": "Publish is off for this chat; the changes were committed and pushed on request.",
-            }.get(self.unpublished_state, "Publish is off for this chat: the changes are left uncommitted."))
+            # and push it still said "left uncommitted" (TAGGY-3557, 2026-12-10). "pushed" means on
+            # the main line; a push to a task branch is a commit that is not there yet.
+            if later in {"commit", "push"}:
+                lines.append({
+                    "committed": "Committed; not on the main branch yet.",
+                    "pushed": "Committed and pushed to the main branch.",
+                }.get(self.unpublished_state, "Not committed yet: after the Reviewer approves, the Crew commits"
+                      + (" and pushes." if later == "push" else ".")))
+            else:
+                lines.append({
+                    "committed": "Publish is off for this chat; the changes were committed on request, "
+                                 "not on the main branch yet.",
+                    "pushed": "Publish is off for this chat; the changes were committed and pushed on request.",
+                }.get(self.unpublished_state, "Publish is off for this chat: the changes are left uncommitted."))
         report = "\n".join(lines)
         return f"{headline}\n\n{text}\n{report}" if headline else f"{text}\n{report}"
 

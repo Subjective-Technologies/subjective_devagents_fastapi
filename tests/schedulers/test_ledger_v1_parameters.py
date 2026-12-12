@@ -203,7 +203,7 @@ def test_publish_off_footer_reports_a_commit_and_push_made_on_request(workspace)
     git('add', '.', cwd=workspace / 'site')
     git('commit', '-qm', 'form', cwd=workspace / 'site')
     action, text = finish(turn)
-    assert action == 'accept' and 'committed on request (not pushed)' in text and 'left uncommitted' not in text
+    assert action == 'accept' and 'committed on request, not on the main branch yet' in text and 'left uncommitted' not in text
 
     git('push', '-q', 'origin', 'HEAD:main', cwd=workspace / 'site')
     action, text = finish(turn)
@@ -261,3 +261,16 @@ def test_a_plan_with_a_manual_check_can_be_redone_before_any_change(tmp_path):
     turn.before_tool('Write', {'file_path': str(tmp_path / 'x'), 'content': 'x'})
     assert 'LEDGER_EXISTS' in turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'],
                                                    'criteria': [{'id': 'a', 'text': 'a', 'check': 'test -f x'}]})
+
+
+def test_a_crew_builder_footer_names_what_happens_after_the_review(workspace):
+    # TAGGY-3575: Builder turns of a chat set to push said "Publish is off for this chat".
+    from subjective_devagents_fastapi.crew_turn import CrewTurn
+    turn = CrewTurn('build', workspace=str(workspace), publish='push').ledger
+    turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
+                         'criteria': [{'id': 'readme', 'text': 'readme', 'check': 'test -f README'}]})
+    turn.before_tool('Write', {'file_path': str(workspace / 'x'), 'content': 'x'})
+    (workspace / 'x').write_text('x')
+    action, text = finish(turn)
+    assert action == 'accept' and 'Publish is off' not in text
+    assert 'after the Reviewer approves, the Crew commits and pushes' in text
