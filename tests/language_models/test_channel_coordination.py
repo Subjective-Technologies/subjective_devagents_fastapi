@@ -615,3 +615,33 @@ def test_write_waits_for_the_journal_only_within_the_grace(bound, monkeypatch):
     assert not session.wait_out_outage(lambda: True)
     session._unreachable_since = time.monotonic() - cc.UNREACHABLE_GRACE - 1
     assert not session.wait_out_outage(lambda: False)
+
+
+def test_a_heartbeat_racing_the_agents_own_release_is_not_a_lost_lease(bound, monkeypatch):
+    """2026-12-13: the Coder committed and released its lease; the heartbeat already on its way
+    came back LEASE_RECOVERY_REQUIRED and the finished turn failed as coordination_lease_lost."""
+    session, journal, identity = bound
+    session.tool('acquire', {'repository': identity.workspace, 'paths': ['.']})
+    lease = session.lease_id
+    original = session.call
+
+    def call(op, **data):
+        if op == 'heartbeat':
+            session.tool('release', {'lease_id': lease})   # lands first
+            raise ModelError('LEASE_RECOVERY_REQUIRED', 'Lease expired/revoked; reconcile before continuing')
+        return original(op, **data)
+    monkeypatch.setattr(session, 'call', call)
+    session.last_check = 0
+    assert session._poll_revocation() is False
+    assert session.revocation is None and session.lease_id is None
+
+
+def test_a_dead_lease_the_agent_did_not_release_still_stops_the_turn(bound, monkeypatch):
+    session, journal, identity = bound
+    session.tool('acquire', {'repository': identity.workspace, 'paths': ['.']})
+
+    def call(op, **data):
+        raise ModelError('LEASE_RECOVERY_REQUIRED', 'Lease expired/revoked; reconcile before continuing')
+    monkeypatch.setattr(session, 'call', call)
+    session.last_check = 0
+    assert session._poll_revocation() is True and session.revocation == 'LEASE_RECOVERY_REQUIRED'

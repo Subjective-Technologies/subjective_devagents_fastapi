@@ -538,6 +538,10 @@ class ChannelSession:
         self.actor, self._authorization, self._client = actor, authorization, client
         self.runtime = ''
         self.lease_id = None
+        # Leases this instance gave back (or is giving back) itself: a heartbeat that was
+        # already on its way when the release landed is answered LEASE_RECOVERY_REQUIRED, and
+        # that is not the channel taking the lease away.
+        self.released = set()
         # Write leases this instance holds: id -> canonical paths (logical and physical).
         self.held = {}
         self.lease_events = []
@@ -1098,6 +1102,9 @@ class ChannelSession:
         if operation not in TOOL_OPERATIONS or not isinstance(data, dict):
             raise ModelError('coordination_operation_forbidden', 'Unknown or privileged coordination operation')
         data = dict(data)
+        if operation == 'release':
+            # Marked before the request: the background heartbeat may race it.
+            self.__dict__.setdefault('released', set()).add(data.get('lease_id', self.lease_id))
         if operation == 'recover_task_lease' and self.identity.sandbox != 'workspace-write':
             raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'Read-only runtime cannot recover write leases')
         if operation == 'acquire':
@@ -1634,9 +1641,10 @@ class ChannelSession:
     def _poll_revocation(self):
         """One lease heartbeat (or touch without a lease). True when the turn must stop."""
         self.last_check = time.monotonic()
+        lease = self.lease_id
         try:
             pending = next(iter(self._usage_pending.values()), None)
-            self.call('heartbeat' if self.lease_id else 'touch', **({'model_usage': pending} if pending else {}))
+            self.call('heartbeat' if lease else 'touch', **({'model_usage': pending} if pending else {}))
             if pending and self._usage_pending.get(pending['id']) == pending:
                 self._usage_pending.pop(pending['id'], None)
             self._unreachable_since = None
@@ -1657,6 +1665,14 @@ class ChannelSession:
                 self._unreachable_since = self._unreachable_since or self.last_check
                 if self.last_check - self._unreachable_since < UNREACHABLE_GRACE:
                     return False
+            if lease and error.code in self._DEAD_LEASE and (lease in getattr(self, 'released', ()) or self.lease_id != lease):
+                # The agent released this lease itself (2026-12-13: the Coder released its lease
+                # after committing, the heartbeat already in flight came back LEASE_RECOVERY_REQUIRED
+                # and the finished, committed turn failed as coordination_lease_lost).
+                if self.lease_id == lease:
+                    self.lease_id = None
+                self.held.pop(lease, None)
+                return False
             self.revocation = error.code
             log.warning('Coordination lease lost channel=%s lease=%s code=%s',
                         self.binding['channel_id'], self.lease_id, error.code)
