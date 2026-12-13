@@ -17,6 +17,7 @@ from pathlib import Path
 import threading
 import tempfile
 import time
+import uuid
 import httpx
 from .language_models.contracts import ModelError
 
@@ -929,7 +930,12 @@ class ChannelSession:
             stat = directory.stat()
             workspace = {'workspace_identity': {'host': socket.gethostname(), 'path': str(directory),
                                                 'directory_id': f'{stat.st_dev}:{stat.st_ino}'}}
+        # One id for this start and its automatic retries: when the first reply is lost (a read
+        # timeout), the journal answers the retry with the same start instead of refusing it.
+        attempt = getattr(self, '_start_attempt', None) or uuid.uuid4().hex
+        self._start_attempt = attempt
         started = self.call('start', workflow_version=version, runtime=identity.id, agent_role=agent_role or self.actor,
+                            start_attempt=attempt,
                             heartbeat_interval=self.heartbeat_interval, **workspace,
                             **({'runtime_model': {'provider': identity.provider, 'model': identity.model}}
                                if self.direct_execution else {}),

@@ -86,3 +86,21 @@ def test_cd_to_a_variable_set_to_a_literal_path_in_the_same_command(tmp_path):
     for command in ('cd $HOME && ls', 'W=$(pwd) && cd $W && ls', f'W={target} cd $W'):
         with pytest.raises(ModelError):
             bash_workdir(command, tmp_path)
+
+
+def test_a_retried_start_carries_the_same_attempt_id(tmp_path, monkeypatch):
+    """2026-12-13: a start whose reply timed out was retried and refused as DISPATCH_SUPPRESSED."""
+    from subjective_devagents_fastapi import channel_coordination
+    monkeypatch.setattr(channel_coordination, 'CALL_BACKOFF', (0,))
+
+    class LostReply(Journal):
+        def __call__(self, body):
+            self.calls.append(body)
+            if body['op'] == 'start' and sum(call['op'] == 'start' for call in self.calls) == 1:
+                raise ModelError('coordination_unavailable', 'transport_ReadTimeout')
+            return {'state': self.state}
+
+    journal = LostReply()
+    session_with(tmp_path, journal)
+    starts = [call for call in journal.calls if call['op'] == 'start']
+    assert len(starts) == 2 and starts[0]['start_attempt'] and starts[0]['start_attempt'] == starts[1]['start_attempt']
