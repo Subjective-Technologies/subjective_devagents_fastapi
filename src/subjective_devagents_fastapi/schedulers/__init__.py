@@ -4,6 +4,7 @@ import os
 from .crew_v1 import CrewV1
 from .ledger_v1 import LedgerV1
 from .legacy import LegacyMultiAgent
+from .manager_v1 import ManagerV1
 from .registry import SchedulerRegistry
 from .simple_v1 import SimpleV1
 from .single_owner import SingleOwner
@@ -28,7 +29,7 @@ def configured_registry() -> SchedulerRegistry:
     if default in gone:
         default = DEFAULT
     disabled = {value.strip() for value in os.environ.get('COLLABORATION_DISABLED_SCHEDULERS', '').split(',')}
-    for scheduler in (LegacyMultiAgent(), SingleOwner(), SimpleV1(), LedgerV1(), CrewV1()):
+    for scheduler in (LegacyMultiAgent(), SingleOwner(), SimpleV1(), LedgerV1(), CrewV1(), ManagerV1()):
         identifier = scheduler.metadata.id
         registry.register(scheduler, enabled=identifier not in disabled, default=identifier == default,
                           retired=identifier in gone)

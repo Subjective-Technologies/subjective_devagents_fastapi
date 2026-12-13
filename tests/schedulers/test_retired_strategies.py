@@ -15,7 +15,7 @@ def production(monkeypatch):
 def test_only_crew_and_plan_build_verify_are_offered_and_pbv_is_the_default(monkeypatch):
     production(monkeypatch)
     rows = catalog(repository_available=True)['schedulers']
-    assert {row['id'] for row in rows} == {'crew_v1', 'ledger_v1'}
+    assert {row['id'] for row in rows} == {'crew_v1', 'ledger_v1', 'manager_v1'}
     assert [row['id'] for row in rows if row['is_default']] == ['ledger_v1']
     # A configured default that is retired falls back to Plan, Build, Verify.
     monkeypatch.setenv('COLLABORATION_DEFAULT_SCHEDULER', 'legacy_multi_agent')
@@ -46,4 +46,4 @@ def test_one_setting_brings_them_back(monkeypatch):
     production(monkeypatch)
     monkeypatch.setenv('COLLABORATION_RETIRED_SCHEDULERS', '')
     assert {row['id'] for row in catalog(repository_available=True)['schedulers']} == {
-        'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1', 'crew_v1'}
+        'legacy_multi_agent', 'single_owner', 'simple_v1', 'ledger_v1', 'crew_v1', 'manager_v1'}
