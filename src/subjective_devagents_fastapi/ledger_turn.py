@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -152,6 +153,10 @@ def _tail(text: str, limit: int = OUTPUT_TAIL) -> str:
     return text if len(text) <= limit else "[...]\n" + text[-limit:]
 
 
+# Read-only tool calls a turn may make before it records a plan.
+READS_BEFORE_PLAN = int(os.environ.get("LEDGER_READS_BEFORE_PLAN", "40"))
+
+
 @dataclass
 class Ledger:
     goal: str
@@ -185,6 +190,8 @@ class LedgerTurn:
     # With Publish off: what git shows the agent did anyway (uncommitted, committed, pushed).
     unpublished_state: str = ""
     asked_back: bool = False
+    # Tool calls made before a plan was recorded (reading the code).
+    reads_before_plan: int = 0
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
@@ -254,6 +261,15 @@ class LedgerTurn:
                     "action=plan (goal, criteria with check commands, steps, size) first. Retrying it "
                     "unchanged is refused again. Reading needs no plan: ls, cat, grep, rg, find, "
                     "sed -n, head, wc, git status/log/diff/show, and pipes of these (find | xargs grep).")
+        if not self.ledger and not writes and name != "Ledger":
+            self.reads_before_plan += 1
+            if self.reads_before_plan > READS_BEFORE_PLAN:
+                # TAGGY-3579 (2026-12-13): 166 reads in 30 minutes, no plan and no edit, then the
+                # context handoff; the successor started reading again.
+                return (f"Error: LEDGER_PLAN_DUE: {self.reads_before_plan - 1} reads and no plan yet. Call "
+                        "Ledger with action=plan now from what you already know (goal, criteria with check "
+                        "commands, steps, size), then make the change. Reading resumes after the plan; a "
+                        "wrong guess is corrected later with action=replan.")
         self.wrote = self.wrote or writes
         return None
 

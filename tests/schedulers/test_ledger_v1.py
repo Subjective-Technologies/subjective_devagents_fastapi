@@ -368,3 +368,16 @@ def test_a_blocked_or_failed_attempt_is_started_again_for_the_same_agent():
     assert ledger.on_outcome(ExecutionOutcome('failed', error_code='rate_limited', assignment=assignment)).action == \
         Action.RESUME_EXECUTION
     assert ledger.on_outcome(ExecutionOutcome('completed', assignment=assignment)).action == Action.COMPLETE_TASK
+
+
+def test_reading_without_a_plan_is_bounded():
+    """TAGGY-3579 (2026-12-13): 166 reads in 30 minutes with no plan and no edit."""
+    from subjective_devagents_fastapi import ledger_turn
+    turn = ledger_turn.LedgerTurn(workspace='/tmp')
+    for _ in range(ledger_turn.READS_BEFORE_PLAN):
+        assert turn.before_tool('Read', {'file_path': 'a.py'}) is None
+    refused = turn.before_tool('Grep', {'pattern': 'x'})
+    assert refused and 'LEDGER_PLAN_DUE' in refused
+    assert turn.before_tool('Ledger', {'action': 'plan'}) is None  # the plan itself is never refused
+    turn.ledger = ledger_turn.Ledger(goal='g', criteria=[], steps=[], size='small')
+    assert turn.before_tool('Read', {'file_path': 'a.py'}) is None
