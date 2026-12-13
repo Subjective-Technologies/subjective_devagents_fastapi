@@ -26,7 +26,7 @@ def test_catalog_declares_the_settings_of_the_new_strategies_only():
     entries = {entry['id']: entry for entry in json.loads(json.dumps(catalog()['schedulers']))}
     ledger = {spec['id']: spec for spec in entries['ledger_v1']['parameters']}
     assert ledger['agent']['kind'] == 'agent' and ledger['agent']['label'] == 'Owner'
-    assert ledger['publish']['default'] == 'off'
+    assert ledger['publish']['default'] == 'push'
     assert [choice['value'] for choice in ledger['publish']['choices']] == ['off', 'commit', 'push']
     assert [spec['id'] for spec in entries['simple_v1']['parameters']] == ['agent']
     assert all(entry['parameters'] == [] for key, entry in entries.items() if key not in {'ledger_v1', 'simple_v1', 'crew_v1', 'manager_v1'})
@@ -35,7 +35,7 @@ def test_catalog_declares_the_settings_of_the_new_strategies_only():
 def test_validation_fills_defaults_and_refuses_bad_values():
     request = TaskRequest(ROSTER, write_capable_agents=('ai_coder', 'ai_db'), write_required=True)
     metadata = LedgerV1.metadata
-    assert validate_parameters(metadata, {}, request) == {'publish': 'off'}
+    assert validate_parameters(metadata, {}, request) == {'publish': 'push'}
     assert validate_parameters(metadata, {'agent': 'ai_db', 'publish': 'push'}, request) == {
         'agent': 'ai_db', 'publish': 'push'}
     for values, code in [({'manager': 'ai_db'}, 'SCHEDULER_PARAMETER_INVALID'),
@@ -75,8 +75,8 @@ def test_hooks_read_the_publish_setting():
     assert ledger_turn_hooks(identity, {'publish': 'push'}).publish == 'push'
     assert 'push origin HEAD:refs/heads/main' in ledger_turn_hooks(identity, {'publish': 'push'}).system()
     assert ledger_turn_hooks(identity, {'publish': 'bogus'}).publish == 'off'
-    assert ledger_turn_hooks(identity).publish == 'off'
-    assert 'Publishing' not in ledger_turn_hooks(identity).system()
+    assert ledger_turn_hooks(identity).publish == 'push'
+    assert 'Publishing' not in ledger_turn_hooks(identity, {'publish': 'off'}).system()
     assert LedgerV1.execution_policy.turn_hooks(identity, {'publish': 'commit'}).publish == 'commit'
 
 

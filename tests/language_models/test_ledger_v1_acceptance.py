@@ -101,7 +101,8 @@ def test_ledger_v1_plans_builds_and_runtime_verifies(tmp_path, monkeypatch, scen
     repo.add_member(channel, 'owner', role='owner')
     repo.add_member(channel, 'ai_coder')
     journal.mutate(channel, 'owner', {'op': 'enable', 'enabled': True}, manager=True, human=True)
-    journal.mutate(channel, 'owner', {'op': 'set_scheduler', 'scheduler_preference': 'ledger_v1'},
+    journal.mutate(channel, 'owner', {'op': 'set_scheduler', 'scheduler_preference': 'ledger_v1',
+                                       'scheduler_parameters': {'publish': 'off'}},
                    manager=True, human=True)
 
     export = {'version': {'version': '20261114000000'}, 'files': [

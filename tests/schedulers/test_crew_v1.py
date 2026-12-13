@@ -74,7 +74,7 @@ def test_builder_is_required_and_must_be_in_the_chat():
     assert missing.value.code == 'SCHEDULER_PARAMETER_REQUIRED'
     with pytest.raises(SchedulerError):
         validate_parameters(CrewV1.metadata, {'builder': 'ai_plan'}, request)     # cannot write
-    assert validate_parameters(CrewV1.metadata, {'builder': 'ai_build'}, request) == {'builder': 'ai_build', 'publish': 'off'}
+    assert validate_parameters(CrewV1.metadata, {'builder': 'ai_build'}, request) == {'builder': 'ai_build', 'publish': 'push'}
 
 
 def test_the_full_relay_plan_test_build_review_ship():

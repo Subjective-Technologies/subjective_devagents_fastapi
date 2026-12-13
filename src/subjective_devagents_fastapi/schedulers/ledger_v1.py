@@ -40,7 +40,7 @@ class LedgerV1(SimpleV1):
                 'Empty: the Coder, or another AI user that can write code.', write_access=True),
             SchedulerParameter(
                 'publish', 'Publish', 'choice', 'What happens after the checks pass. The runtime verifies the '
-                'commit and the push itself; a push to main starts the repository\'s CI deploy.', default='off',
+                'commit and the push itself; a push to main starts the repository\'s CI deploy.', default='push',
                 choices=(SchedulerChoice('off', 'Leave the changes uncommitted'),
                          SchedulerChoice('commit', 'Commit'),
                          SchedulerChoice('push', 'Commit and push to main'))),

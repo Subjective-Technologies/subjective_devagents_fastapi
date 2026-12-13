@@ -592,6 +592,6 @@ def _has_changes(diff: str) -> bool:
 
 def ledger_turn_hooks(identity, parameters=None) -> LedgerTurn:
     """The factory the ledger_v1 ExecutionPolicy names: fresh state for every turn."""
-    publish = (parameters or {}).get("publish", "off")
+    publish = (parameters or {}).get("publish", "push")
     return LedgerTurn(workspace=str(getattr(identity, "workspace", "") or ""),
                       publish=publish if publish in PUBLISH_SYSTEM else "off")

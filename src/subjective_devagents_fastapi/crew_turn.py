@@ -235,5 +235,5 @@ def crew_turn_hooks(stage: str):
     """A turn_hooks factory for one stage: fresh state for every turn."""
     def factory(identity, parameters=None):
         return CrewTurn(stage, workspace=str(getattr(identity, "workspace", "") or ""),
-                        publish=(parameters or {}).get("publish", "off"))
+                        publish=(parameters or {}).get("publish", "push"))
     return factory

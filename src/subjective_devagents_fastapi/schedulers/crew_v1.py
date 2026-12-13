@@ -73,7 +73,7 @@ class CrewV1:
                 'or lists concrete changes. Never changes files (code_review_agent). Empty: no review stage.'),
             SchedulerParameter(
                 'publish', 'Publish', 'choice', 'What happens after the Reviewer approves. The runtime verifies '
-                'the commit and the push itself; a push to main starts the repository\'s CI deploy.', default='off',
+                'the commit and the push itself; a push to main starts the repository\'s CI deploy.', default='push',
                 choices=(SchedulerChoice('off', 'Leave the changes uncommitted'),
                          SchedulerChoice('commit', 'Commit'),
                          SchedulerChoice('push', 'Commit and push to main'))),
@@ -128,7 +128,7 @@ class CrewV1:
         slot = lambda name: parameters.get(name) if parameters.get(name) in roster else None
         stage = assignment.stage or 'build'
         builder = slot('builder') or assignment.agent_id
-        publish = parameters.get('publish', 'off')
+        publish = parameters.get('publish', 'push')
 
         def to(next_stage, agent, note=''):
             return SchedulerDecision(Action.HANDOFF, (agent,), stage=next_stage, note=note)
