@@ -181,3 +181,31 @@ def test_a_push_whose_ci_failed_is_not_reported_as_done(repo, monkeypatch):  # n
     report = session.direct_report('completed')
     assert session.deploy_failed is True
     assert f'dashboard NOT DEPLOYED: the CI run for {SHA[:12]} failed' in report and 'boom' in report
+
+
+def test_a_later_turn_still_checks_the_deploy_of_an_earlier_push(repo, monkeypatch):  # noqa: F811
+    (repo / '.subjective').mkdir()
+    (repo / '.subjective' / 'deploy.json').write_text(MANIFEST)
+    run(repo, 'git', 'add', '.')
+    run(repo, 'git', 'commit', '-qm', 'earlier turn of the task')
+    earlier = run(repo, 'git', 'rev-parse', 'HEAD')
+    run(repo, 'git', 'push', '-q', 'origin', 'main')
+    session = session_for(repo, OwnershipJournal())
+    state = {'dispatches': {'d': {'task_id': 'T1'}, 'old': {'task_id': 'T1'}, 'other': {'task_id': 'T2'}},
+             'commit_owners': {earlier: {'dispatch_id': 'old', 'repository': str(repo)},
+                               OLD: {'dispatch_id': 'other', 'repository': str(repo)}}}
+    real_call = session.call
+    monkeypatch.setattr(session, 'call', lambda op, **kw: {'state': state} if op == 'snapshot' else real_call(op, **kw))
+    monkeypatch.setattr(session, '_ci_status', lambda sha: ('failed', 'CI failed: boom') if sha == earlier else (None, None))
+    monkeypatch.setattr(deploy_check, 'live_commit', lambda url, field: OLD)
+    report = session.direct_report('completed')
+    assert f'dashboard NOT DEPLOYED: the CI run for {earlier[:12]} failed' in report and session.deploy_failed
+
+    # Someone pushed on top later and that build is live: the earlier commit is contained, so live.
+    (repo / 'a.txt').write_text('later\n')
+    run(repo, 'git', 'commit', '-qam', 'someone else')
+    later = run(repo, 'git', 'rev-parse', 'HEAD')
+    monkeypatch.setattr(deploy_check, 'live_commit', lambda url, field: later)
+    session.deploy_failed = False
+    report = session.direct_report('completed')
+    assert f'dashboard live at {later[:12]}, which contains {earlier[:12]}' in report and not session.deploy_failed

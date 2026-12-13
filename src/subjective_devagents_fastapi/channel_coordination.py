@@ -1090,10 +1090,12 @@ class ChannelSession:
         pushes = ', '.join(f'{target} at {sha[:12]}' for target, sha in self.direct_pushes[-5:]) or 'no verified push observed'
         failure = f'\nReason: {error_code[:160]}' if error_code else ''
         deployment = 'no verified deployment recorded'
-        if self.direct_deploys:
+        earlier = self._earlier_task_deploys() if status == 'completed' else []
+        if self.direct_deploys or earlier:
             from . import deploy_check
             try:
-                lines = deploy_check.verify(self.direct_deploys, sleep=self._deploy_wait_sleep, ci=self._ci_status)
+                lines = deploy_check.verify(self.direct_deploys + earlier, sleep=self._deploy_wait_sleep,
+                                            ci=self._ci_status, reached=self._live_contains)
                 # A push whose CI failed is not finished work: the turn ends failed (ci_failed) so
                 # the strategy relaunches the agent with these error lines in front of it.
                 self.deploy_failed = any(deploy_check.NOT_DEPLOYED in line for line in lines)
@@ -1121,6 +1123,64 @@ class ChannelSession:
                     self._send_touch({'progress_phase': 'working'})
                 except Exception:  # noqa: BLE001 - the report is written whatever the journal says
                     log.warning('Deployment wait heartbeat failed dispatch=%s', self.binding.get('dispatch_id'))
+
+    def _earlier_task_deploys(self, query=None):
+        """Declared deployments of commits this task pushed in its earlier turns.
+
+        A relaunched or continued agent that pushes nothing new still owns the earlier push:
+        TAGGY-3579's dashboard commit failed CI, and the next turn pushed only Taggy and ended
+        'completed' (2026-12-13). For each repository the task committed to, the newest task
+        commit on a declared branch is checked like a push of this turn."""
+        from . import deploy_check, publication_scope as scope
+        if getattr(self.identity, 'ssh_host', None):
+            return []
+        query = query or scope.git
+        try:
+            state = self.call('snapshot')['state']
+        except Exception:  # noqa: BLE001 - the record is written without it
+            return []
+        dispatches = state.get('dispatches') or {}
+        task = (dispatches.get(self.binding['dispatch_id']) or {}).get('task_id')
+        if not task:
+            return []
+        covered = {item[3] for item in self.direct_deploys}
+        by_repo = {}
+        for sha, owner in (state.get('commit_owners') or {}).items():
+            if (dispatches.get(owner.get('dispatch_id')) or {}).get('task_id') == task and owner.get('repository'):
+                by_repo.setdefault(owner['repository'], []).append(sha)
+        found = []
+        for repo, shas in by_repo.items():
+            if covered & set(shas):
+                continue                    # this turn pushed here: already checked
+            try:
+                manifest = json.loads(query(repo, 'show', f'HEAD:{deploy_check.MANIFEST}') or '')
+                branches = {str(e.get('branch')) for e in manifest.get('deploys') or [] if isinstance(e, dict)}
+            except (ValueError, AttributeError):
+                continue
+            for branch in sorted(branches):
+                ref = 'refs/remotes/origin/' + branch
+                pushed = [sha for sha in shas if query(repo, 'merge-base', '--is-ancestor', sha, ref) is not None]
+                newest = [sha for sha in pushed if not any(
+                    other != sha and query(repo, 'merge-base', '--is-ancestor', sha, other) is not None
+                    for other in pushed)]
+                if not newest:
+                    continue
+                sha = newest[0]
+                remote = deploy_check.github_repository(query(repo, 'remote', 'get-url', 'origin'))
+                if remote:
+                    self.direct_deploy_repos = {**(getattr(self, 'direct_deploy_repos', None) or {}), sha: remote}
+                self.direct_deploy_paths = {**(getattr(self, 'direct_deploy_paths', None) or {}), sha: repo}
+                for target in deploy_check.targets(query(repo, 'show', f'{sha}:{deploy_check.MANIFEST}'), branch):
+                    found.append((target['name'], target['url'], target['field'], sha))
+        return found[:deploy_check.MAX_TARGETS]
+
+    def _live_contains(self, sha, live):
+        """Whether the live build's commit already contains `sha` (others pushed after it)."""
+        from . import publication_scope as scope
+        repo = (getattr(self, 'direct_deploy_paths', None) or {}).get(sha)
+        if not repo or not re.fullmatch(r'[0-9a-f]{7,40}', live or ''):
+            return False
+        return scope.git(repo, 'merge-base', '--is-ancestor', sha, live) is not None
 
     def _ci_status(self, sha):
         """The GitHub Actions outcome of a pushed commit, read with the company's GITHUB_TOKEN."""
@@ -1672,6 +1732,7 @@ class ChannelSession:
         manifest = query(repo, 'show', f'{sha}:{deploy_check.MANIFEST}')
         found = deploy_check.targets(manifest, branch)
         if found:
+            self.direct_deploy_paths = {**(getattr(self, 'direct_deploy_paths', None) or {}), sha: repo}
             repository = deploy_check.github_repository(query(repo, 'remote', 'get-url', remote))
             if repository:
                 self.direct_deploy_repos = {**(getattr(self, 'direct_deploy_repos', None) or {}), sha: repository}

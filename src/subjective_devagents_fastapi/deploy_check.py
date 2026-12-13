@@ -93,7 +93,7 @@ def live_commit(url, field, timeout=10.0):
     return value if _SHA.fullmatch(value) else None
 
 
-def _same(live, sha):
+def _same_commit(live, sha):
     return bool(live) and (live.startswith(sha.lower()) or sha.lower().startswith(live))
 
 
@@ -176,16 +176,22 @@ def ci_status(repository, sha, token, client=None):
             client.close()
 
 
-def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock=time.monotonic, ci=None):
+def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock=time.monotonic, ci=None,
+           reached=None):
     """One line per declared deployment of the pushed commits: live, not live yet, or unreadable.
 
     `ci(sha)` returns ci_status() for a pushed commit: a failed CI run ends the wait for that
-    deployment (it will never go live) and its error lines join the record."""
+    deployment (it will never go live) and its error lines join the record. `reached(sha, live)`
+    says whether a live build that is not `sha` already contains it (later pushes on the branch)."""
     wait = DEPLOY_WAIT if wait is None else wait
     interval = DEPLOY_INTERVAL if interval is None else interval
     read = read or live_commit
     seen, failures = {}, {}
     deadline = clock() + wait
+
+    def _same(live, sha):
+        return _same_commit(live, sha) or bool(live and reached and reached(sha, live))
+
     while True:
         for key, (_name, url, field, sha) in enumerate(pending):
             if not _same(seen.get(key), sha) and key not in failures:
@@ -201,8 +207,10 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
     lines = []
     for key, (name, url, _field, sha) in enumerate(pending):
         live = seen.get(key)
-        if _same(live, sha):
+        if _same_commit(live, sha):
             lines.append(f'{name} live at {sha[:12]} ({url})')
+        elif _same(live, sha):
+            lines.append(f'{name} live at {live[:12]}, which contains {sha[:12]} ({url})')
         elif key in failures:
             lines.append(f'{name} {NOT_DEPLOYED} for {sha[:12]} failed, so {url} still serves '
                          f'{(live or "an older build")[:12]}. Fix the failure and push again.\n{failures[key]}')
