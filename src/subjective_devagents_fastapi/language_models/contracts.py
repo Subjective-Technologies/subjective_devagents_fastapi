@@ -93,6 +93,8 @@ class ModelResult:
     error_code: str | None = None
     # Coordinated work: the structured checkpoint a successor instance continues from.
     checkpoint: dict | None = None
+    # rate_limited: seconds until the provider's limit resets, when the proxy said so.
+    retry_after: float | None = None
 
 
 Emit = Callable[[str, dict], None]

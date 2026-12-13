@@ -54,7 +54,9 @@ class SimpleV1:
     # task continues in a successor dispatch. The journal's failure policy decides how
     # (SERVICE_RESTARTED retries the dispatch, CONTEXT_HANDOFF briefs the successor from the
     # checkpoint); either way the task must not be failed and the prompt must not be lost.
-    RESUMABLE = ('service_restarted', 'context_handoff')
+    # A rate limit too: every account serving the model is cooling down, and the journal
+    # starts the successor once the limit resets (2026-12-13: four tasks were failed instead).
+    RESUMABLE = ('service_restarted', 'context_handoff', 'rate_limited')
 
     def on_outcome(self, result: ExecutionOutcome) -> SchedulerDecision:
         if result.decision_id:

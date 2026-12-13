@@ -337,7 +337,8 @@ class LanguageModel:
             log.exception("LanguageModel could not record turn timing turn_id=%s", identifier)
         try:
             answer = {'text': result.text, 'error_code': result.error_code, **work_trail(trail),
-                      **({'checkpoint': result.checkpoint} if result.checkpoint else {})}
+                      **({'checkpoint': result.checkpoint} if result.checkpoint else {}),
+                      **({'retry_after': result.retry_after} if result.retry_after else {})}
             completion = (coordination.completion_payload(result.status, result.error_code, answer)
                           if coordination and coordination.delegation else None)
             self.store.finish(identifier, result, completion=completion)

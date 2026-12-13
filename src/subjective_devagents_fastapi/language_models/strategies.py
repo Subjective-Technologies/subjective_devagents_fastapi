@@ -495,6 +495,28 @@ MAX_TOOL_ROUNDS = 200
 # Replies cut off at the provider's output cap that one turn recovers from by asking for
 # smaller steps; past this the turn fails as incomplete_provider_output.
 MAX_CUT_OFF_REPLIES = 2
+# A 429 whose reset is this close is waited out inside the turn (a few times at most). A
+# longer one ends the turn with retry_after, and the journal resumes the task at the reset
+# (2026-12-13: both Claude accounts cooled down for 1 h; four tasks failed at the first 429).
+RATE_LIMIT_WAIT_IN_TURN = float(os.environ.get("API_AGENT_RATE_LIMIT_WAIT", "120") or 120)
+RATE_LIMIT_UNKNOWN_WAIT = 20.0
+MAX_RATE_LIMIT_WAITS = 3
+
+
+def retry_after_seconds(headers, body: str = "") -> float | None:
+    """Seconds until the provider's limit resets: Retry-After, else CLIProxy's reset_seconds."""
+    raw = (headers or {}).get("retry-after") if hasattr(headers, "get") else None
+    try:
+        if raw is not None and float(raw) > 0:
+            return float(raw)
+    except (TypeError, ValueError):
+        pass
+    try:
+        error = json.loads(body).get("error")
+        seconds = float(error.get("reset_seconds")) if isinstance(error, dict) else 0
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return seconds if seconds > 0 else None
 CUT_OFF_KEEP_CHARS = 2000
 CUT_OFF_NOTICE = ("Your last reply was cut off at the model's output limit, so none of it ran and no tool "
                   "call was made. Work in smaller steps: change a large file with several Edit calls or "
@@ -1217,7 +1239,8 @@ class ApiAgent(ModelStrategy):
                 # The checkpoint travels as structured data (answer["checkpoint"]); pasted into
                 # the reply it showed the person a raw JSON dump instead of what went wrong
                 # (TAGGY-3575). The Chat API reads it from text only for older runtimes.
-                result = ModelResult(result.status, result.text, result.session_id, result.error_code, checkpoint)
+                result = ModelResult(result.status, result.text, result.session_id, result.error_code, checkpoint,
+                                     retry_after=result.retry_after)
         return result
 
     @staticmethod
@@ -1428,6 +1451,7 @@ class ApiAgent(ModelStrategy):
         seen_reads: dict[str, int] = {}
         excluded_rounds, excluded_seconds = 0, 0.0
         cut_off_replies = 0
+        rate_limit_waits = 0
         for _ in range(MAX_TOOL_ROUNDS):
             progress["rounds"] += 1
             counted = progress["rounds"] - excluded_rounds
@@ -1539,6 +1563,23 @@ class ApiAgent(ModelStrategy):
                     emit("activity", {"text": "Model request went to an account without this model; retrying"})
                     emit("runtime_status", {"phase": "model"})
                     continue
+                if coordination and outcome.error_code == "rate_limited":
+                    wait = outcome.retry_after or RATE_LIMIT_UNKNOWN_WAIT
+                    if (attempt < 2 and rate_limit_waits < MAX_RATE_LIMIT_WAITS and wait <= RATE_LIMIT_WAIT_IN_TURN
+                            and time.monotonic() + wait < deadline):
+                        rate_limit_waits += 1
+                        emit("activity", {"text": f"Model accounts are rate-limited; retrying in {round(wait)}s"})
+                        resume_at = time.monotonic() + wait
+                        while time.monotonic() < resume_at:
+                            if cancelled():
+                                return ModelResult("cancelled", error_code="cancelled_during_request")
+                            await asyncio.sleep(min(1.0, max(0.0, resume_at - time.monotonic())))
+                        emit("runtime_status", {"phase": "model"})
+                        continue
+                    minutes = max(1, round(wait / 60))
+                    emit("activity", {"text": f"Model accounts are rate-limited for about {minutes} min; "
+                                              "the task continues when the limit resets"})
+                    return ModelResult("failed", error_code="rate_limited", retry_after=wait)
                 if outcome.error_code == "model_unavailable" and model_gone(identity, attempt + 1):
                     # Not a routing hiccup: the model is retired or refused by every account.
                     # Retrying cannot help; the person picks another model for this agent.
@@ -2071,7 +2112,9 @@ class ApiAgent(ModelStrategy):
                     log.warning("Provider HTTP error provider=%s model=%s status=%d code=%s%s",
                                 identity.provider, identity.model, response.status_code, code,
                                 provider_error_summary(response.text[:2000]))
-                    return ModelResult("timed_out" if code == "timed_out" else "failed", error_code=code)
+                    return ModelResult("timed_out" if code == "timed_out" else "failed", error_code=code,
+                                       retry_after=retry_after_seconds(response.headers, response.text[:2000])
+                                       if code == "rate_limited" else None)
                 try:
                     data = response.json()
                     choice = data["choices"][0]

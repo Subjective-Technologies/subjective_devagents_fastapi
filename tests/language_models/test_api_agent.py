@@ -1060,3 +1060,73 @@ def test_a_write_waits_out_a_journal_restart_instead_of_failing(request_data, mo
     assert result.status == "completed" and result.text == "Read it."
     assert coordination.waits == 2 and coordination.guards == 3
     assert "source" in proxy.requests[1][2]["messages"][-1]["content"]
+
+
+from subjective_devagents_fastapi.language_models.contracts import ModelResult  # noqa: E402
+
+
+def _coordinated(**extra):
+    from types import SimpleNamespace
+
+    from subjective_devagents_fastapi.schedulers.models import ExecutionPolicy
+
+    return SimpleNamespace(context=lambda: 'test', revoked=lambda: False, checkpoint=lambda *_: None,
+                           successor_available=True,
+                           execution_policy=ExecutionPolicy(guard_coder_scoping=False, fixed_deadline=True), **extra)
+
+
+def test_a_short_rate_limit_is_waited_out_inside_the_turn(request_data, monkeypatch):
+    from subjective_devagents_fastapi.language_models import strategies
+
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    monkeypatch.setattr(strategies, 'RATE_LIMIT_UNKNOWN_WAIT', 0.2)
+    answers = [ModelResult('failed', error_code='rate_limited'),
+               ({'content': 'Done after the wait.'}, 'stop', {})]
+
+    async def respond(*_args):
+        return answers.pop(0)
+
+    events = []
+    agent = ApiAgent()
+    monkeypatch.setattr(agent, '_call', respond)
+    result = agent.run(replace(request_data, timeout=1000, coordination=_coordinated()),
+                       lambda kind, data: events.append((kind, data)), lambda: False)
+    assert result.status == 'completed' and result.text == 'Done after the wait.'
+    assert any(kind == 'activity' and 'rate-limited; retrying' in data['text'] for kind, data in events)
+
+
+def test_a_long_rate_limit_ends_the_turn_with_the_reset_time(request_data, monkeypatch):
+    """2026-12-13: every Claude account cooled down for an hour. The turn stops with the reset
+    time so the journal resumes the task then, instead of failing it."""
+    monkeypatch.setenv('TEST_AGENT_KEY', 'fixture-key')
+    calls = []
+
+    async def respond(*_args):
+        calls.append(1)
+        return ModelResult('failed', error_code='rate_limited', retry_after=3600)
+
+    events = []
+    agent = ApiAgent()
+    monkeypatch.setattr(agent, '_call', respond)
+    result = agent.run(replace(request_data, timeout=1000, coordination=_coordinated()),
+                       lambda kind, data: events.append((kind, data)), lambda: False)
+    assert result.status == 'failed' and result.error_code == 'rate_limited' and result.retry_after == 3600
+    assert len(calls) == 1
+    assert any(kind == 'activity' and 'about 60 min' in data['text'] for kind, data in events)
+
+
+def test_the_proxy_reset_time_is_read_from_its_429():
+    from subjective_devagents_fastapi.language_models.strategies import retry_after_seconds
+
+    assert retry_after_seconds({'retry-after': '42'}) == 42
+    body = json.dumps({'error': {'code': 'model_cooldown', 'reset_seconds': 3661}})
+    assert retry_after_seconds({}, body) == 3661
+    assert retry_after_seconds({}, '{"error": {"type": "rate_limit_error"}}') is None
+
+
+def test_crew_and_direct_runs_resume_after_a_rate_limit():
+    from subjective_devagents_fastapi.schedulers.models import Action, ExecutionOutcome
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+
+    decision = SimpleV1().on_outcome(ExecutionOutcome('failed', None, 'rate_limited', None, ''))
+    assert decision.action == Action.RESUME_EXECUTION

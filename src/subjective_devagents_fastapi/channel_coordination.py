@@ -1734,6 +1734,8 @@ class ChannelSession:
                                      or error_code in {'model_request_timed_out', 'service_restarted', 'tool_timed_out'})
                                     and 'uncertain' not in str(error_code),
                 'failed_before_start': not self.start_acknowledged}
+        if isinstance(result, dict) and result.get('retry_after'):
+            data['retry_after'] = result['retry_after']   # the journal resumes the task after the reset
         if self.scheduler:
             from dataclasses import asdict
             from .schedulers.models import ExecutionOutcome
