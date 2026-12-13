@@ -32,6 +32,18 @@ API_AGENT_CALL_TIMEOUT = 300.0
 STALL_FLOOR = float(os.environ.get("API_AGENT_STALL_SECONDS", "150") or 150)
 STALL_FACTOR = 4.0
 
+# How long Claude reasons before each step. Sent as nothing, the proxy left Sonnet at its
+# highest effort: on 2026-12-13 a Coder spent 11,000-29,000 output tokens (2-5 minutes) of
+# hidden reasoning before a single grep or sed, and a 30-minute turn made 16-40 steps.
+# API_AGENT_REASONING_EFFORT: low, medium, high, or empty to send none.
+CLAUDE_REASONING_EFFORT = os.environ.get("API_AGENT_REASONING_EFFORT", "medium").strip().lower()
+
+
+def reasoning_effort(identity) -> str | None:
+    if str(getattr(identity, "provider", "") or "").lower() != "claude":
+        return None
+    return CLAUDE_REASONING_EFFORT if CLAUDE_REASONING_EFFORT in {"low", "medium", "high"} else None
+
 
 def stall_limit(slowest_answer: float) -> float:
     return min(API_AGENT_CALL_TIMEOUT, max(STALL_FLOOR, STALL_FACTOR * slowest_answer))
@@ -2095,6 +2107,9 @@ class ApiAgent(ModelStrategy):
     async def _call(self, identity, token: str, messages: list, tools: dict, timeout: float, cancelled: Cancelled):
         timeout = min(timeout, API_AGENT_CALL_TIMEOUT)
         payload = {"model": identity.model, "messages": messages, "stream": False}
+        effort = reasoning_effort(identity)
+        if effort:
+            payload["reasoning_effort"] = effort
         if tools:
             payload["tools"] = list(tools.values())
 

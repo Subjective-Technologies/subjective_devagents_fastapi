@@ -335,3 +335,21 @@ def test_a_slow_check_counts_as_failing_not_as_a_failed_task():
     assert action == 'continue' and 'did not finish in time' in feedback
     (action, result), _ = finish(turn, 'Done.', [ModelResult('interrupted', error_code='remote_outcome_unknown')])
     assert action == 'stop' and result.error_code == 'remote_outcome_unknown'
+
+
+def test_the_review_diff_leaves_out_lock_files_and_repeats_and_keeps_every_source_file():
+    """2026-12-13: a package-lock.json diff filled the 60,000-character review diff, the reviewer saw
+    no TaskCard.tsx change and blocked a task whose six checks passed."""
+    from subjective_devagents_fastapi.ledger_turn import DIFF_LIMIT, review_diff
+
+    lock = 'diff --git a/package-lock.json b/package-lock.json\n--- a/package-lock.json\n+++ b/package-lock.json\n' + \
+        '+  "node_modules/x": {}\n' * 5000
+    card = ('diff --git a/src/TaskCard.tsx b/src/TaskCard.tsx\n--- a/src/TaskCard.tsx\n+++ b/src/TaskCard.tsx\n'
+            '@@ -1 +1 @@\n-old\n+createPortal(menu, document.body)\n')
+    again = card.replace('a/src/', 'a/web/src/').replace('b/src/', 'b/web/src/')
+    big = 'diff --git a/src/big.ts b/src/big.ts\n' + '+x\n' * 20000
+    text = review_diff('# /repo/web\n' + lock + card + big + '# /repo\n' + again)
+    assert len(text) < DIFF_LIMIT
+    assert 'createPortal(menu, document.body)' in text and text.count('createPortal') == 1
+    assert 'lock file changed' in text and 'node_modules/x' not in text
+    assert 'more characters of this file not shown' in text

@@ -106,6 +106,42 @@ MAX_PUBLISH_ATTEMPTS = 3
 CHECK_SECONDS = 600.0
 OUTPUT_TAIL = 3000
 DIFF_LIMIT = 60000
+# One file's share of the review diff, so a big file cannot push the others out of it.
+FILE_DIFF_LIMIT = 15000
+# Generated dependency locks: their diff is noise to a reviewer and can fill the whole
+# budget. On 2026-12-13 a jsdom entry in package-lock.json took it all, the review saw no
+# TaskCard.tsx or worker change, and blocked a task whose six checks passed.
+LOCK_FILES = frozenset({"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+                        "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum", "composer.lock",
+                        "Gemfile.lock"})
+
+
+def review_diff(text: str) -> str:
+    """The review diff without lock files and repeated files, each file cut to its share.
+
+    A submodule's changes appear twice (in its own repository and, with --submodule=diff, in the
+    superproject); the second copy is dropped."""
+    import hashlib
+
+    out, seen = [], set()
+    for section in re.split(r"(?m)^(?=diff --git |# )", text or ""):
+        if not section.startswith("diff --git "):
+            if section.strip():
+                out.append(section)
+            continue
+        header, _, body = section.partition("\n")
+        path = header.rsplit(" b/", 1)[-1].strip()
+        if path.rsplit("/", 1)[-1] in LOCK_FILES:
+            out.append(f"{header}\n(lock file changed, {body.count(chr(10))} diff lines not shown)\n")
+            continue
+        digest = hashlib.sha256(re.sub(r"(?m)^(?:diff --git|index|---|\+\+\+) .*$", "", body).encode()).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        if len(section) > FILE_DIFF_LIMIT:
+            section = section[:FILE_DIFF_LIMIT] + f"\n... ({len(section) - FILE_DIFF_LIMIT} more characters of this file not shown)\n"
+        out.append(section)
+    return "".join(out)
 _ID = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 # A check that cannot fail proves nothing.
 _TRIVIAL = re.compile(r"^\s*(?:true|:|exit\s+0|echo(?:\s.*)?|printf(?:\s.*)?)\s*;?\s*$", re.S)
@@ -448,7 +484,7 @@ class LedgerTurn:
                           60.0)
             if not isinstance(created, ModelResult) and created.strip() and not created.startswith("Error:"):
                 parts.append(f"# {top} (new, untracked files)\n{created}")
-        return "\n".join(parts)[:DIFF_LIMIT]
+        return review_diff("\n".join(parts))[:DIFF_LIMIT]
 
     def _check(self, key: str) -> str:
         return next((item["check"] for item in self.ledger.criteria if item["id"] == key), "")

@@ -1130,3 +1130,20 @@ def test_crew_and_direct_runs_resume_after_a_rate_limit():
 
     decision = SimpleV1().on_outcome(ExecutionOutcome('failed', None, 'rate_limited', None, ''))
     assert decision.action == Action.RESUME_EXECUTION
+
+
+def test_claude_steps_are_sent_with_a_bounded_reasoning_effort(request_data, monkeypatch):
+    """2026-12-13: with no effort sent, Sonnet reasoned 11k-29k tokens (2-5 min) before each grep."""
+    from subjective_devagents_fastapi.language_models import strategies
+
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    for provider, expected in (("claude", "medium"), ("codex", None)):
+        with ScriptedProxy([completion(content="ok")]) as proxy:
+            identity = replace(request_data.identity, api_base_url=proxy.url, provider=provider)
+            ApiAgent().run(replace(request_data, identity=identity), lambda *_: None, lambda: False)
+        assert proxy.requests[0][2].get("reasoning_effort") == expected
+    monkeypatch.setattr(strategies, "CLAUDE_REASONING_EFFORT", "")
+    with ScriptedProxy([completion(content="ok")]) as proxy:
+        identity = replace(request_data.identity, api_base_url=proxy.url, provider="claude")
+        ApiAgent().run(replace(request_data, identity=identity), lambda *_: None, lambda: False)
+    assert "reasoning_effort" not in proxy.requests[0][2]
