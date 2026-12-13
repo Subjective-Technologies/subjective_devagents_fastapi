@@ -79,3 +79,94 @@ def test_without_a_declaration_the_record_still_says_nothing_was_verified(repo):
     session._declared_deploys(str(repo), 'main', run(repo, 'git', 'rev-parse', 'HEAD'), scope.git)
     assert session.direct_deploys == []
     assert 'Deployment: no verified deployment recorded' in session.direct_report('completed')
+
+
+def test_github_repository_reads_owner_and_name_from_common_remotes():
+    for url in ('git@github.com:Acme/dash.git', 'https://github.com/Acme/dash.git', 'https://github.com/Acme/dash',
+                'ssh://git@github.com/Acme/dash.git', 'https://x-access-token@github.com/Acme/dash.git'):
+        assert deploy_check.github_repository(url) == 'Acme/dash', url
+    assert deploy_check.github_repository('https://gitlab.com/Acme/dash.git') is None
+    assert deploy_check.github_repository(None) is None
+
+
+def test_failure_excerpt_keeps_the_reasons_not_the_noise():
+    log = '\n'.join([
+        '2026-12-13T22:36:11.1136541Z [team-map] failed to relay directory users: TypeError: bad URL',
+        '2026-12-13T22:38:22.7275945Z \x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m test/a.test.ts > brand > border',
+        '2026-12-13T22:38:22.7506641Z ##[error]AssertionError: border on card = 2.68:1: expected 2.67 to be >= 3',
+        '2026-12-13T22:38:22.7528201Z ##[error]AssertionError: border on card = 2.68:1: expected 2.67 to be >= 3',
+        '2026-12-13T22:38:22.7600000Z all good here',
+    ])
+    text = deploy_check.failure_excerpt(log)
+    assert 'FAIL test/a.test.ts > brand > border' in text
+    assert text.count('AssertionError: border on card') == 1
+    assert 'all good here' not in text and '\x1b' not in text and '2026-12-13T' not in text
+
+
+class _Response:
+    def __init__(self, status=200, body=None, text='', headers=None):
+        self.status_code, self._body, self.text, self.headers = status, body, text, headers or {}
+
+    def json(self):
+        return self._body
+
+
+class _GitHub:
+    """Answers the three Actions endpoints ci_status reads; records which requests carried the token."""
+
+    def __init__(self, runs):
+        self.runs, self.calls = runs, []
+
+    def get(self, url, params=None, headers=None):
+        self.calls.append((url, 'Authorization' in (headers or {})))
+        if url.endswith('/actions/runs'):
+            return _Response(body={'workflow_runs': self.runs})
+        if url.endswith('/jobs'):
+            return _Response(body={'jobs': [{'id': 9, 'name': 'Test', 'conclusion': 'failure',
+                                             'steps': [{'name': 'Install', 'conclusion': 'success'},
+                                                       {'name': 'Test', 'conclusion': 'failure'}]}]})
+        if url.endswith('/actions/jobs/9/logs'):
+            return _Response(302, headers={'location': 'https://blob.example.com/log?sig=1'})
+        return _Response(text='##[error]AssertionError: contrast 2.68 below 3\n')
+
+
+def test_ci_status_names_the_failed_step_and_its_errors_without_sending_the_token_to_the_blob():
+    github = _GitHub([{'id': 5, 'name': 'Pipeline', 'status': 'completed', 'conclusion': 'failure',
+                       'html_url': 'https://github.com/Acme/dash/actions/runs/5'}])
+    state, detail = deploy_check.ci_status('Acme/dash', SHA, 'ghp_x', client=github)
+    assert state == 'failed'
+    assert 'workflow Pipeline' in detail and 'job Test: failed step Test' in detail
+    assert 'AssertionError: contrast 2.68 below 3' in detail
+    assert ('https://blob.example.com/log?sig=1', False) in github.calls
+
+
+def test_ci_status_running_or_passing():
+    assert deploy_check.ci_status('Acme/dash', SHA, 't', client=_GitHub(
+        [{'id': 1, 'status': 'in_progress', 'conclusion': None}])) == ('running', None)
+    assert deploy_check.ci_status('Acme/dash', SHA, 't', client=_GitHub(
+        [{'id': 1, 'status': 'completed', 'conclusion': 'success'}])) == (None, None)
+    assert deploy_check.ci_status('Acme/dash', SHA, None) == (None, None)
+
+
+def test_a_failed_ci_run_ends_the_wait_and_tells_the_agent_why():
+    now = [0.0]
+    lines = deploy_check.verify([('dashboard', URL, 'commit', SHA)], wait=300, interval=15,
+                                read=lambda *_: OLD, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                clock=lambda: now[0], ci=lambda sha: ('failed', 'CI failed: workflow Pipeline\nboom'))
+    assert now[0] == 0
+    assert lines[0].startswith(f'dashboard NOT DEPLOYED: the CI run for {SHA[:12]} failed')
+    assert 'Fix the failure and push again.' in lines[0] and lines[0].endswith('boom')
+
+
+def test_the_deployment_wait_keeps_the_dispatch_alive(repo, monkeypatch):  # noqa: F811
+    session = session_for(repo, OwnershipJournal())
+    session.heartbeat_interval = 1.0
+    sent = []
+    monkeypatch.setattr(session, '_send_touch', lambda payload: sent.append(payload))
+    clock = [100.0]
+    monkeypatch.setattr('subjective_devagents_fastapi.channel_coordination.time.monotonic', lambda: clock[0])
+    monkeypatch.setattr('subjective_devagents_fastapi.channel_coordination.time.sleep',
+                        lambda s: clock.__setitem__(0, clock[0] + s))
+    session._last_touch = clock[0]
+    session._deploy_wait_sleep(3.5)
+    assert len(sent) == 3 and clock[0] == 103.5

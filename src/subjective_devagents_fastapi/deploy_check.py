@@ -97,18 +97,104 @@ def _same(live, sha):
     return bool(live) and (live.startswith(sha.lower()) or sha.lower().startswith(live))
 
 
-def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock=time.monotonic):
-    """One line per declared deployment of the pushed commits: live, not live yet, or unreadable."""
+_GITHUB_REMOTE = re.compile(r'(?:git@github\.com:|(?:ssh://git@|https://(?:[^/@]+@)?)github\.com/)'
+                            r'([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}?)(?:\.git)?/?')
+_ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_STAMP = re.compile(r'^\d{4}-\d\d-\d\dT[\d:.]+Z ')
+CI_FAILED = {'failure', 'timed_out', 'startup_failure'}
+CI_EXCERPT_LINES = 25
+CI_EXCERPT_CHARS = 2500
+
+
+def github_repository(remote_url):
+    """owner/name of a github.com remote URL, or None."""
+    match = _GITHUB_REMOTE.fullmatch((remote_url or '').strip())
+    return match.group(1) if match else None
+
+
+def failure_excerpt(log_text):
+    """The lines of a failed job log that say why, most telling first: GitHub's error
+    annotations, then test FAIL lines, then other error lines (a noisy test can print the
+    same console error hundreds of times). Falls back to the end of the log."""
+    ranked, seen = ([], [], []), set()
+    for raw in (log_text or '').splitlines():
+        line = ' '.join(_STAMP.sub('', _ANSI.sub('', raw)).split())
+        if not line or line in seen:
+            continue
+        rank = (0 if line.startswith('##[error]') else 1 if re.search(r'(^| )FAIL |✗|×', line)
+                else 2 if re.search(r'AssertionError|Error:|error TS\d', line) else None)
+        if rank is not None:
+            seen.add(line)
+            ranked[rank].append(line.removeprefix('##[error]')[:300])
+    lines = ranked[0] + ranked[1] + ranked[2]
+    if not lines:
+        lines = [' '.join(_STAMP.sub('', _ANSI.sub('', x)).split())[:300]
+                 for x in (log_text or '').splitlines()[-CI_EXCERPT_LINES:]]
+    return '\n'.join(lines[:CI_EXCERPT_LINES])[:CI_EXCERPT_CHARS]
+
+
+def ci_status(repository, sha, token, client=None):
+    """('failed', detail), ('running', None) or (None, None) for the GitHub Actions runs of `sha`.
+
+    detail names the workflow, job and failed steps, then the error lines of the job log, so
+    the agent that pushed can fix the failure instead of waiting for a deploy that never comes
+    (TAGGY-3586, 2026-12-13: CI failed, the record only said 'not live yet')."""
+    if not (repository and token):
+        return None, None
+    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+               'User-Agent': 'Subjective-DevAgents'}
+    base = 'https://api.github.com/repos/' + repository
+    own = client is None
+    client = client or httpx.Client(timeout=15, follow_redirects=False, trust_env=False)
+    try:
+        response = client.get(f'{base}/actions/runs', params={'head_sha': sha, 'per_page': 20}, headers=headers)
+        if response.status_code != 200:
+            return None, None
+        runs = response.json().get('workflow_runs') or []
+        failed = [run for run in runs if run.get('conclusion') in CI_FAILED]
+        if not failed:
+            return ('running', None) if any(run.get('status') != 'completed' for run in runs) else (None, None)
+        run = failed[0]
+        detail = [f"CI failed: workflow {run.get('name') or '?'} ({run.get('html_url') or ''})"]
+        response = client.get(f"{base}/actions/runs/{run['id']}/jobs", params={'per_page': 50}, headers=headers)
+        jobs = (response.json().get('jobs') or []) if response.status_code == 200 else []
+        for job in [job for job in jobs if job.get('conclusion') in CI_FAILED][:2]:
+            steps = [step.get('name') for step in job.get('steps') or [] if step.get('conclusion') in CI_FAILED]
+            detail.append(f"job {job.get('name')}: failed step {', '.join(map(str, steps)) or '?'}")
+            logs = client.get(f"{base}/actions/jobs/{job['id']}/logs", headers=headers)
+            if logs.status_code in (301, 302, 303, 307, 308) and logs.headers.get('location', '').startswith('https://'):
+                # Signed blob URL: the token must not travel with it.
+                logs = client.get(logs.headers['location'], headers={'User-Agent': 'Subjective-DevAgents'})
+            if logs.status_code == 200:
+                detail.append(failure_excerpt(logs.text))
+        return 'failed', '\n'.join(detail)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return None, None
+    finally:
+        if own:
+            client.close()
+
+
+def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock=time.monotonic, ci=None):
+    """One line per declared deployment of the pushed commits: live, not live yet, or unreadable.
+
+    `ci(sha)` returns ci_status() for a pushed commit: a failed CI run ends the wait for that
+    deployment (it will never go live) and its error lines join the record."""
     wait = DEPLOY_WAIT if wait is None else wait
     interval = DEPLOY_INTERVAL if interval is None else interval
     read = read or live_commit
-    seen = {}
+    seen, failures = {}, {}
     deadline = clock() + wait
     while True:
         for key, (_name, url, field, sha) in enumerate(pending):
-            if not _same(seen.get(key), sha):
+            if not _same(seen.get(key), sha) and key not in failures:
                 seen[key] = read(url, field)
-        if all(_same(seen.get(key), item[3]) for key, item in enumerate(pending)) or clock() >= deadline:
+                if ci and not _same(seen[key], sha):
+                    state, detail = ci(sha)
+                    if state == 'failed':
+                        failures[key] = detail
+        if all(_same(seen.get(key), item[3]) or key in failures for key, item in enumerate(pending)) \
+                or clock() >= deadline:
             break
         sleep(max(0.0, min(interval, deadline - clock())))
     lines = []
@@ -116,6 +202,9 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
         live = seen.get(key)
         if _same(live, sha):
             lines.append(f'{name} live at {sha[:12]} ({url})')
+        elif key in failures:
+            lines.append(f'{name} NOT DEPLOYED: the CI run for {sha[:12]} failed, so {url} still serves '
+                         f'{(live or "an older build")[:12]}. Fix the failure and push again.\n{failures[key]}')
         elif live:
             lines.append(f'{name} not live yet: {url} serves {live[:12]}, the push was {sha[:12]}')
         else:

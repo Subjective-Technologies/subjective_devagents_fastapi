@@ -1093,11 +1093,43 @@ class ChannelSession:
         if self.direct_deploys:
             from . import deploy_check
             try:
-                deployment = '; '.join(deploy_check.verify(self.direct_deploys))
+                deployment = '; '.join(deploy_check.verify(self.direct_deploys, sleep=self._deploy_wait_sleep,
+                                                           ci=self._ci_status))
             except Exception:
                 log.exception('Deployment check failed dispatch=%s', self.binding.get('dispatch_id'))
         return (f"Execution record (runtime)\nExecution: {implementation}{failure}\nTests: {tests}\n"
                 f"Commit: {commits}\nPush: {pushes}\nDeployment: {deployment}")
+
+    def _deploy_wait_sleep(self, seconds):
+        """Sleep through the deployment wait while the dispatch stays alive.
+
+        The activity sender is stopped before this report, so a five-minute wait sent no
+        heartbeat: the journal timed the finished dispatch out (HEARTBEAT_TIMEOUT) and started
+        a successor on work that was already pushed (TAGGY-3586, 2026-12-13)."""
+        end = time.monotonic() + seconds
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, self.heartbeat_interval))
+            if time.monotonic() - self._last_touch >= self.heartbeat_interval and self.can_execute():
+                self._last_touch = time.monotonic()
+                try:
+                    self._send_touch({'progress_phase': 'working'})
+                except Exception:  # noqa: BLE001 - the report is written whatever the journal says
+                    log.warning('Deployment wait heartbeat failed dispatch=%s', self.binding.get('dispatch_id'))
+
+    def _ci_status(self, sha):
+        """The GitHub Actions outcome of a pushed commit, read with the company's GITHUB_TOKEN."""
+        from . import deploy_check, vault_context
+        repository = (getattr(self, 'direct_deploy_repos', None) or {}).get(sha)
+        if not repository or not vault_context.available(self):
+            return None, None
+        try:
+            token = vault_context.read_value(self, vault_context.CLONE_CREDENTIAL)
+        except ModelError:
+            return None, None
+        return deploy_check.ci_status(repository, sha, token)
 
     def recoverable_leases(self, same_agent=False):
         # Write leases only: the Chat API recovers nothing else, and a read lease holds no
@@ -1622,7 +1654,7 @@ class ChannelSession:
             for repo, remote, dst, expected in self._direct_push_targets:
                 if scope.remote_head(repo, remote, dst, runner) == expected:
                     self.direct_pushes.append((f'{remote}/{dst}', expected))
-                    self._declared_deploys(repo, dst, expected, runner)
+                    self._declared_deploys(repo, dst, expected, runner, remote)
             self._direct_push_targets = []
         if not scope.COMMIT_MAKERS.search(command or ''):
             return
@@ -1630,12 +1662,17 @@ class ChannelSession:
             if not self._attribute_direct_commits(folder, query):
                 return
 
-    def _declared_deploys(self, repo, branch, sha, query):
+    def _declared_deploys(self, repo, branch, sha, query, remote='origin'):
         """Remember where the repository says CI deploys this branch, read at the pushed commit."""
         from . import deploy_check
 
         manifest = query(repo, 'show', f'{sha}:{deploy_check.MANIFEST}')
-        for target in deploy_check.targets(manifest, branch):
+        found = deploy_check.targets(manifest, branch)
+        if found:
+            repository = deploy_check.github_repository(query(repo, 'remote', 'get-url', remote))
+            if repository:
+                self.direct_deploy_repos = {**(getattr(self, 'direct_deploy_repos', None) or {}), sha: repository}
+        for target in found:
             entry = (target['name'], target['url'], target['field'], sha)
             self.direct_deploys = [x for x in self.direct_deploys if x[:3] != entry[:3]] + [entry]
 
