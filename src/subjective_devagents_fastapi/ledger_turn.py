@@ -155,6 +155,8 @@ def _tail(text: str, limit: int = OUTPUT_TAIL) -> str:
 
 # Read-only tool calls a turn may make before it records a plan.
 READS_BEFORE_PLAN = int(os.environ.get("LEDGER_READS_BEFORE_PLAN", "40"))
+# Read-only tool calls a turn may make after the plan, or after its last change, before it changes something.
+READS_BEFORE_CHANGE = int(os.environ.get("LEDGER_READS_BEFORE_CHANGE", "40"))
 
 
 @dataclass
@@ -192,6 +194,8 @@ class LedgerTurn:
     asked_back: bool = False
     # Tool calls made before a plan was recorded (reading the code).
     reads_before_plan: int = 0
+    # Read-only tool calls since the last change (after the plan).
+    reads_since_change: int = 0
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
@@ -270,6 +274,15 @@ class LedgerTurn:
                         "Ledger with action=plan now from what you already know (goal, criteria with check "
                         "commands, steps, size), then make the change. Reading resumes after the plan; a "
                         "wrong guess is corrected later with action=replan.")
+        if self.ledger and name != "Ledger":
+            self.reads_since_change = 0 if writes else self.reads_since_change + 1
+            if self.reads_since_change > READS_BEFORE_CHANGE:
+                # TAGGY-3579 (2026-12-13): after the plan, 160 reads and no edit; each context
+                # compaction dropped the files and the agent read the same ones again (12 times).
+                return (f"Error: LEDGER_CHANGE_DUE: {self.reads_since_change - 1} reads since the plan or the last "
+                        "change, and nothing changed. Make the change now with Edit or Write. Do not read whole "
+                        "files again: read only the lines you are about to change (sed -n 'a,bp' file, "
+                        "grep -n). Reading resumes after a change.")
         self.wrote = self.wrote or writes
         return None
 

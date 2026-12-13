@@ -381,3 +381,16 @@ def test_reading_without_a_plan_is_bounded():
     assert turn.before_tool('Ledger', {'action': 'plan'}) is None  # the plan itself is never refused
     turn.ledger = ledger_turn.Ledger(goal='g', criteria=[], steps=[], size='small')
     assert turn.before_tool('Read', {'file_path': 'a.py'}) is None
+
+
+def test_reading_after_the_plan_without_a_change_is_bounded():
+    """TAGGY-3579 (2026-12-13): 160 reads after the plan, the same files read again after each compaction."""
+    from subjective_devagents_fastapi import ledger_turn
+    turn = ledger_turn.LedgerTurn(workspace='/tmp')
+    turn.ledger = ledger_turn.Ledger(goal='g', criteria=[], steps=[], size='small')
+    for _ in range(ledger_turn.READS_BEFORE_CHANGE):
+        assert turn.before_tool('Read', {'file_path': 'a.py'}) is None
+    refused = turn.before_tool('Bash', {'command': 'cat a.py'})
+    assert refused and 'LEDGER_CHANGE_DUE' in refused
+    assert turn.before_tool('Edit', {'file_path': 'a.py'}) is None  # a change is always allowed
+    assert turn.before_tool('Read', {'file_path': 'a.py'}) is None  # and reading resumes after it
