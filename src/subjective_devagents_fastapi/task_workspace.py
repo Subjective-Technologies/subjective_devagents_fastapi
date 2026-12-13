@@ -34,6 +34,17 @@ SHARED_DEPENDENCIES = ('node_modules',)
 _TAGGY = re.compile(r'\bTAGGY-(\d{1,7})\b')
 
 
+def _installed(source: Path) -> bool:
+    """The base checkout's dependency folder holds packages, not just tool caches (.vite-temp).
+
+    A link to an empty folder sent every task's tests to "module not found" and the Coder spent
+    minutes reinstalling (2026-12-13); without the link the agent installs into its own folder."""
+    try:
+        return source.is_dir() and any(not entry.name.startswith('.') for entry in source.iterdir())
+    except OSError:
+        return False
+
+
 def enabled() -> bool:
     return os.environ.get('SUBJECTIVE_DEVAGENTS_TASK_WORKTREES', '1').strip().lower() not in {'0', 'false', 'off', 'no'}
 
@@ -228,7 +239,8 @@ def materialize(workspace: str | Path, target: str | Path, git_env=None) -> list
         _add_worktree(base / nested, location, branch_for(folder))
         for name in SHARED_DEPENDENCIES:
             source, link = base / nested / name, location / name
-            if source.is_dir() and not link.exists() and _git(location, 'check-ignore', '-q', name + '/', timeout=10)[0] == 0:
+            if (_installed(source) and not link.exists()
+                    and _git(location, 'check-ignore', '-q', name + '/', timeout=10)[0] == 0):
                 link.symlink_to(source)
                 # `node_modules/` (trailing slash) does not match a symlink; exclude the link
                 # itself so it never shows as an untracked change or blocks publication.

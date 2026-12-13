@@ -30,7 +30,7 @@ def base(tmp_path):
     (nested / '.gitignore').write_text('node_modules/\n')
     git(nested, 'add', '.')
     git(nested, 'commit', '-qm', 'svc')
-    (nested / 'node_modules').mkdir()
+    (nested / 'node_modules' / 'react').mkdir(parents=True)
     (root / '.gitignore').write_text('.worktrees/\nservices/svc/\n')
     git(root, 'add', '.')
     git(root, 'commit', '-qm', 'parent')
@@ -341,3 +341,14 @@ def test_task_folders_stay_out_of_the_base_status(base):
     task_workspace.create(base, 'taggy-4-abc')
     (base / '.gitignore').write_text('services/svc/\n')   # the company repo does not ignore them
     assert git(base, 'status', '--porcelain', '--', '.worktrees') == ''
+
+
+def test_an_empty_shared_dependency_folder_is_not_linked(base):
+    """2026-12-13: the base checkout's node_modules held only .vite-temp; every task folder
+    linked to it and the Coder spent minutes finding out and reinstalling."""
+    shared = base / 'services' / 'svc' / 'node_modules'
+    (shared / 'react').rmdir()
+    (shared / '.vite-temp').mkdir()
+    folder = task_workspace.create(base, 'taggy-2-abc')
+    task_workspace.materialize(folder, 'services/svc/app.py')
+    assert not (folder / 'services' / 'svc' / 'node_modules').exists()
