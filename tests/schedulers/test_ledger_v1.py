@@ -354,3 +354,17 @@ def test_the_review_diff_leaves_out_lock_files_and_repeats_and_keeps_every_sourc
     assert 'createPortal(menu, document.body)' in text and text.count('createPortal') == 1
     assert 'lock file changed' in text and 'node_modules/x' not in text
     assert 'more characters of this file not shown' in text
+
+
+def test_a_blocked_or_failed_attempt_is_started_again_for_the_same_agent():
+    from subjective_devagents_fastapi.schedulers.models import Action, Assignment, ExecutionOutcome
+    ledger = LedgerV1()
+    assignment = Assignment('ai_coder', None, (), parameters=())
+    for status, code in (('blocked', 'LEDGER_REVIEW_REJECTED'), ('failed', 'incomplete_provider_output')):
+        again = ledger.on_outcome(ExecutionOutcome(status, error_code=code, assignment=assignment))
+        assert (again.action, again.agents, again.stage) == (Action.HANDOFF, ('ai_coder',), 'build')
+    assert ledger.on_outcome(ExecutionOutcome('blocked', decision_id='q1', assignment=assignment)).action == \
+        Action.REQUEST_USER_INPUT
+    assert ledger.on_outcome(ExecutionOutcome('failed', error_code='rate_limited', assignment=assignment)).action == \
+        Action.RESUME_EXECUTION
+    assert ledger.on_outcome(ExecutionOutcome('completed', assignment=assignment)).action == Action.COMPLETE_TASK

@@ -145,6 +145,23 @@ def test_select_runtime_rejects_browser_work_without_a_model(tmp_path, monkeypat
     assert 'browser_exec' in str(error.value)
 
 
+def test_a_test_run_also_gets_the_browser_when_the_host_has_one(tmp_path, monkeypatch):
+    """Production 2026-12-13: a Tester's `npx playwright test` was refused mid-turn."""
+    from subjective_devagents_fastapi import collaboration
+    identity = Identity('tester', 'claude', model='t', strategy='api_agent', workspace=str(tmp_path), home=str(tmp_path),
+                        sandbox='read-only', api_base_url='http://unused', api_key_env='K')
+    tester = {'mode': 'read', 'role_file': 'agents/roles/pytest_agent.md'}
+    monkeypatch.setattr(rp, 'browser_runtime_validated', lambda: True)
+    selected, _ = collaboration.select_runtime(tester, identity, 'Run the tests', capabilities=['test_exec'])
+    assert selected.test_exec and selected.browser_exec
+    selected, _ = collaboration.select_runtime(tester, identity, 'Run the tests', capabilities=['test_exec'],
+                                               grants=['fs_read', 'test_exec'])
+    assert selected.test_exec and not selected.browser_exec
+    monkeypatch.setattr(rp, 'browser_runtime_validated', lambda: False)
+    selected, _ = collaboration.select_runtime(tester, identity, 'Run the tests', capabilities=['test_exec'])
+    assert selected.test_exec and not selected.browser_exec
+
+
 def test_editor_rename_does_not_require_host_write(tmp_path):
     from subjective_devagents_fastapi.collaboration import select_runtime
 

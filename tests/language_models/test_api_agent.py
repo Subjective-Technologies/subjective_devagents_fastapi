@@ -1240,3 +1240,20 @@ def test_an_autonomous_strategy_answers_askuser_with_decide_yourself(request_dat
     blocked = call(question="Delete the production table?", category="DESTRUCTIVE_ACTION_AUTHORIZATION",
                    decision_id="drop-1")
     assert asked and getattr(blocked, "status", None) == "blocked"
+
+
+def test_a_read_only_dispatch_is_told_what_it_may_run(identity):
+    """2026-12-13: read-only roles were told Bash was unavailable, then ran commands that were refused."""
+    from subjective_devagents_fastapi.language_models.strategies import agent_system_prompt, read_only_rule
+    assert read_only_rule({"Read"}) == "This session is read-only: Bash, Write and Edit are unavailable."
+    rule = read_only_rule({"Read", "Bash"}, {"test_exec": True, "build_exec": False, "browser_exec": True})
+    assert "Bash runs read commands" in rule and "pytest" in rule and "playwright" in rule
+    assert "npm run build" not in rule
+    reader = replace(identity, sandbox="read-only")
+    assert "pytest" in agent_system_prompt(reader, tools={"Bash", "Read"}, runtime_profile={"test_exec": True})
+
+
+def test_an_autonomous_task_is_not_told_to_ask_the_person(identity):
+    from subjective_devagents_fastapi.language_models.strategies import agent_system_prompt
+    prompt = agent_system_prompt(identity, autonomous=True)
+    assert "AskUser" not in prompt and "Nobody answers questions" in prompt

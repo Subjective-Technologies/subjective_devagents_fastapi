@@ -250,14 +250,22 @@ def test_inspection_can_use_the_configured_company_checkout(guarded, tmp_path, m
     bound.guard('Bash', {'command': f'cd "{company_repo}" && git ls-remote origin main'})
     assert calls == []
     with pytest.raises(ModelError, match='configured checkout'):
-        bound.guard('Bash', {'command': f'cd "{tmp_path}" && git status'})
+        bound.guard('Bash', {'command': 'cd /usr && git status'})
+
+
+def test_scratch_output_in_the_temp_folder_can_be_read(guarded):
+    """2026-12-13: `tail /tmp/vite.log` after a background dev server was refused."""
+    bound, calls, workspace = guarded
+    bound.guard('Bash', {'command': 'cd /tmp && tail -50 vite.log'})
+    bound.guard('Bash', {'command': f'W={workspace} && cd "$W" && git status'})
+    assert calls == []
 
 
 @pytest.mark.parametrize('command', [
     'cd $HOME && git status',
     'cd "$(dirname /tmp/x)" && git log',
     "cd 'unterminated && git log",
-    'cd ../../.. && git log --oneline',
+    'cd /etc && git log --oneline',
 ])
 def test_a_non_literal_or_escaping_cd_still_fails_closed(guarded, command):
     bound, _, _ = guarded

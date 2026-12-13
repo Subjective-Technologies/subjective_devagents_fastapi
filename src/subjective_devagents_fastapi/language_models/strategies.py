@@ -926,7 +926,28 @@ def _read_signature(call: dict) -> str | None:
     return None
 
 
-def agent_system_prompt(identity, *, direct=False, tools=None) -> str:
+READ_ONLY_RUNS = (
+    ("test_exec", "tests (pytest, npm test, npx vitest run, go test)"),
+    ("build_exec", "builds and type checks (npm run build, tsc, vite build)"),
+    ("browser_exec", "browser tests (npx playwright test, selenium)"),
+)
+
+
+def read_only_rule(tools, runtime_profile=None) -> str:
+    """What a read-only dispatch may run, said up front (2026-12-13: 27 commands were refused
+    as BLOCKED_EXECUTION_CAPABILITY because the prompt said Bash was unavailable while it was not)."""
+    if "Bash" not in (tools or ()):
+        return "This session is read-only: Bash, Write and Edit are unavailable."
+    profile = runtime_profile or {}
+    runs = [text for key, text in READ_ONLY_RUNS if profile.get(key)]
+    return ("This session is read-only: Write and Edit are unavailable, and no command may change files, "
+            "commit, push or install. Bash runs read commands (ls, cat, grep, find, git status/log/diff/show)"
+            + (", and " + "; ".join(runs) if runs else "")
+            + ". Anything else is refused: do not try it. When the task needs a change, report exactly what "
+            "to change and where, so a teammate with write access makes it.")
+
+
+def agent_system_prompt(identity, *, direct=False, tools=None, runtime_profile=None, autonomous=False) -> str:
     lines = [
         "You are a coding assistant with tool access to one real workspace. Use tools to inspect or "
         "change it instead of guessing. When several independent steps are needed (reading or searching "
@@ -935,7 +956,7 @@ def agent_system_prompt(identity, *, direct=False, tools=None) -> str:
         f"Workspace root: {identity.workspace}",
     ]
     if identity.sandbox != "workspace-write":
-        lines.append("This session is read-only." if direct else "This session is read-only: Bash, Write and Edit are unavailable.")
+        lines.append("This session is read-only." if direct else read_only_rule(tools, runtime_profile))
     elif not identity.ssh_host:
         from ..task_workspace import branch_for, task_root
         roots = task_root(identity.workspace)
@@ -966,17 +987,24 @@ def agent_system_prompt(identity, *, direct=False, tools=None) -> str:
                      "Use AskUser for a concrete question. Report any blocker plainly.")
     elif identity.allowed_tools:
         lines.append("Only these tools are available: " + ", ".join(sorted(identity.allowed_tools)))
-    lines.append(
-        "If you are genuinely uncertain about a decision only the user can make, or need "
-        "information only they have, call AskUser with your question instead of guessing. "
-        "That ends your turn; their next message answers it and the conversation continues."
-    )
+    if autonomous:
+        lines.append(
+            "Nobody answers questions during this task: it runs to the end without the person. When "
+            "something is unclear, choose the most reasonable option, state the assumption in your reply, "
+            "and continue."
+        )
+    else:
+        lines.append(
+            "If you are genuinely uncertain about a decision only the user can make, or need "
+            "information only they have, call AskUser with your question instead of guessing. "
+            "That ends your turn; their next message answers it and the conversation continues."
+        )
     lines.append(
         "You are running inside the devagents backend service itself. Never kill or restart "
         "that service (its systemd unit, or its own process) with Bash: doing so terminates "
         "your own execution immediately, mid-task, with no way to resume automatically. If a "
-        "restart is genuinely needed to see a change, make the code change, then tell the user "
-        "to restart the service themselves and stop there."
+        "restart is genuinely needed to see a change, make and commit the code change and say "
+        "in your reply that the service needs a restart; the deploy restarts it."
     )
     lines.append("When no further tool call is needed, answer the user directly in plain text.")
     return "\n".join(lines)
@@ -1375,7 +1403,9 @@ class ApiAgent(ModelStrategy):
             "sandbox": identity.sandbox,
             "effective_tools": sorted(tools),
         })
-        messages = [{"role": "system", "content": agent_system_prompt(identity, direct=direct, tools=tools)}]
+        messages = [{"role": "system", "content": agent_system_prompt(
+            identity, direct=direct, tools=tools, runtime_profile=runtime_profile,
+            autonomous=bool(getattr(policy, "autonomous", False)))}]
         if coordination:
             messages[0]["content"] += "\n" + (coordination.direct_context() if direct else coordination.context())
         if editor_request:

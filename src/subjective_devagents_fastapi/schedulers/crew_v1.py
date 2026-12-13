@@ -29,7 +29,7 @@ from .models import (
     Action, ExecutionOutcome, ExecutionPolicy, SchedulerChoice, SchedulerDecision, SchedulerError, SchedulerMetadata,
     SchedulerParameter, TaskRequest,
 )
-from .simple_v1 import SimpleV1
+from .simple_v1 import SimpleV1, relaunch
 
 SLOTS = {'plan': 'planner', 'test': 'tester', 'build': 'builder', 'review': 'reviewer', 'ship': 'builder'}
 
@@ -116,6 +116,10 @@ class CrewV1:
         return SchedulerDecision(Action.DISPATCH_AGENT, (parameters[SLOTS[stage]],), stage=stage)
 
     def on_outcome(self, result: ExecutionOutcome) -> SchedulerDecision:
+        assignment = result.assignment
+        again = relaunch(result, getattr(assignment, 'agent_id', None), getattr(assignment, 'stage', None) or 'build')
+        if again:
+            return again
         if result.decision_id or result.error_code in SimpleV1.RESUMABLE or result.status != 'completed':
             return SimpleV1().on_outcome(result)
         assignment = result.assignment

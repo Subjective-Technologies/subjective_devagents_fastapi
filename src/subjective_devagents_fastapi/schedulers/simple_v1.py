@@ -3,6 +3,24 @@ from .models import (
     TaskRequest,
 )
 
+# Outcomes a fresh attempt cannot fix: the person must act (a model nobody serves, missing credentials).
+NO_RELAUNCH = frozenset({'model_not_served', 'authentication_required', 'cancelled', 'cancelled_before_start',
+                         'AGENT_MODEL_REQUIRED'})
+
+
+def relaunch(result: ExecutionOutcome, agent, stage, note=''):
+    """A failed or blocked step started again with a fresh turn, instead of stopping the task for
+    the person (2026-12-13: checks that still failed, a rejected review, a push that did not go
+    through, each ended the task). The Chat API bounds this by COORDINATION_MAX_RELAUNCHES."""
+    if (not agent or result.decision_id or result.status not in {'failed', 'blocked', 'timed_out'}
+            or result.error_code in SimpleV1.RESUMABLE or result.error_code in NO_RELAUNCH):
+        return None
+    reason = result.error_code or result.status
+    return SchedulerDecision(Action.HANDOFF, (agent,), stage=stage, note=note or (
+        f'The previous attempt ended without finishing ({reason}); its report is above. Continue from the task '
+        'folder as it is now: fix what stopped it, finish the task, and publish it as this chat\'s Publish '
+        'setting says.'))
+
 
 class SimpleV1:
     metadata = SchedulerMetadata(

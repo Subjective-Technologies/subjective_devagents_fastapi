@@ -18,7 +18,7 @@ from .models import (
     Action, ExecutionOutcome, ExecutionPolicy, SchedulerChoice, SchedulerDecision, SchedulerMetadata,
     SchedulerParameter, TaskRequest,
 )
-from .simple_v1 import SimpleV1
+from .simple_v1 import SimpleV1, relaunch
 
 # Setting id -> the stage its agent works in.
 WORKER_SLOTS = {'coder': 'code', 'tester': 'test', 'logs': 'logs'}
@@ -108,6 +108,11 @@ class ManagerV1:
         failed_worker = self._failed_worker(result)
         if failed_worker:
             return failed_worker
+        assignment = result.assignment
+        if assignment and (assignment.stage or MANAGE) == MANAGE:
+            again = relaunch(result, assignment.agent_id, MANAGE)
+            if again:
+                return again
         if result.decision_id or result.error_code in SimpleV1.RESUMABLE or result.status != 'completed':
             return SimpleV1().on_outcome(result)
         assignment = result.assignment

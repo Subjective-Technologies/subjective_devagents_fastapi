@@ -327,6 +327,11 @@ def select_runtime(profile, identity, assignment, *, stage=None, capabilities=No
         # "go ahead" after a plan left it read-only, with no test execution and no
         # git_write. Its authorization is the agent's grants, not the latest sentence.
         requirements = widen(requirements, grants or (), profiles, grants)
+    if requirements.test_exec:
+        # A dispatch that runs tests may need a browser for them, and finding out from a
+        # refused `npx playwright test` halfway through the turn stopped the task. widen()
+        # leaves it alone where no host profile offers a browser or the agent lacks the grant.
+        requirements = widen(requirements, ('browser_exec',), profiles, grants)
     if direct and sandbox == 'workspace-write' and (grants is None or 'fs_write' in grants):
         # Keep authorized tools available during investigation, even if the latest turn
         # does not explicitly repeat the original request to edit the workspace.

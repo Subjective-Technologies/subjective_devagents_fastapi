@@ -116,8 +116,14 @@ def test_the_reviewer_sends_back_only_real_defects_and_converges():
 
 def test_failures_questions_and_restarts_keep_their_meaning():
     crew = CrewV1()
-    assert crew.on_outcome(outcome('build', 'ai_build', status='failed')).action == Action.FAIL_TASK
-    assert crew.on_outcome(outcome('build', 'ai_build', status='blocked')).action == Action.BLOCK_TASK
+    # A failed or blocked step starts again with a fresh turn of the same agent (bounded by the Chat API).
+    for status in ('failed', 'blocked'):
+        again = crew.on_outcome(outcome('build', 'ai_build', status=status, error_code='LEDGER_REVIEW_REJECTED'))
+        assert (again.action, again.agents, again.stage) == (Action.HANDOFF, ('ai_build',), 'build')
+        assert 'LEDGER_REVIEW_REJECTED' in again.note
+    assert crew.on_outcome(outcome('build', 'ai_build', status='failed', error_code='model_not_served')).action == \
+        Action.FAIL_TASK
+    assert crew.on_outcome(outcome('build', 'ai_build', status='cancelled')).action == Action.CANCEL_EXECUTION
     assert crew.on_outcome(outcome('plan', 'ai_plan', status='blocked', decision_id='q1')).action == Action.REQUEST_USER_INPUT
     assert crew.on_outcome(outcome('test', 'ai_test', status='failed', error_code='service_restarted')).action == \
         Action.RESUME_EXECUTION

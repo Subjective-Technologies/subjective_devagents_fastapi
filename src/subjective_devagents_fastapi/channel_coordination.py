@@ -15,6 +15,7 @@ import socket
 import subprocess
 from pathlib import Path
 import threading
+import tempfile
 import time
 import httpx
 from .language_models.contracts import ModelError
@@ -240,8 +241,23 @@ def lease_roots(identity):
     return roots
 
 
+# Least time between two activity pings from the background sender.
+ACTIVITY_MIN_GAP = float(os.environ.get('COORDINATION_ACTIVITY_MIN_GAP', '5'))
+
+
 def _inside(path, roots):
     return any(path == root or path.is_relative_to(root) for root in roots)
+
+
+_VARIABLE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+
+
+def _expand(value, known):
+    """``value`` with variables from ``known`` substituted, or None when it stays non-literal."""
+    if not value:
+        return value
+    expanded = _VARIABLE.sub(lambda match: known.get(match.group(1) or match.group(2)) or match.group(0), value)
+    return None if re.search(r'[$`]', expanded) else expanded
 
 
 def bash_workdir(command, workspace):
@@ -253,6 +269,7 @@ def bash_workdir(command, workspace):
     """
     root = Path(workspace).resolve()
     current = root
+    known = {}
     for part, separator in _split_shell(command):
         if not part:
             continue
@@ -260,10 +277,20 @@ def bash_workdir(command, workspace):
             tokens = shlex.split(part, posix=True)
         except ValueError:
             raise ModelError('LEASE_SCOPE_MISMATCH', 'Shell working directory is not a literal path') from None
+        if tokens[:1] == ['export'] and len(tokens) > 1 and all(_ASSIGNMENT.match(token) for token in tokens[1:]):
+            tokens = tokens[1:]
+        if tokens and all(_ASSIGNMENT.match(token) for token in tokens) and separator in {'&&', ';', None}:
+            # `W=/subjective/x && cd "$W"`: a variable set to a literal path earlier in the
+            # same command is that path (2026-12-13: such commands were refused as non-literal).
+            for token in tokens:
+                name, value = token.split('=', 1)
+                known[name] = _expand(value, known)
+            continue
         while tokens and _ASSIGNMENT.match(tokens[0]):
             del tokens[0]
         if not tokens:
             continue
+        tokens = [_expand(token, known) or token for token in tokens]
         if tokens[0] == 'cd':
             # `|` and `||` do not leave the following command in that directory.
             if separator not in {'&&', ';', None}:
@@ -861,9 +888,15 @@ class ChannelSession:
             self._sender_wake.wait(min(1.0, self._poll_interval()))
             self._sender_wake.clear()
             while not self._sender_stop and self.can_execute():
+                # Pings closer together than ACTIVITY_MIN_GAP are merged (latest wins): each is a
+                # journal write, and a burst of tool calls made one apiece (2026-12-13).
+                deadline = getattr(self, '_sent_at', 0.0) + ACTIVITY_MIN_GAP
+                while not self._sender_stop and time.monotonic() < deadline:
+                    time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                 payload, self._sender_next = self._sender_next, None
-                if payload is None:
+                if payload is None or self._sender_stop:
                     break
+                self._sent_at = time.monotonic()
                 try:
                     self._send_touch(payload)
                     if not self.lease_id:
@@ -1232,7 +1265,9 @@ class ChannelSession:
                 from .runtime_profiles import is_verification_command
                 if is_verification_command(command):
                     return
-            if name != 'Bash' or shell_effect(command) != 'READ_ONLY' or re.search(r'[<>$`()\n]', command):
+            # Discarding or merging stderr writes nothing; any other redirection or expansion may.
+            plain = re.sub(r'\s(?:2>&1|[12]?>\s?/dev/null)(?=\s|$)', ' ', ' ' + command + ' ')
+            if name != 'Bash' or shell_effect(command) != 'READ_ONLY' or re.search(r'[<>$`()\n]', plain):
                 raise ModelError('BLOCKED_EXECUTION_CAPABILITY', 'Read-only runtime permits observation and test commands only'
                                  + ('' if self.verification else '; this dispatch has no verify profile'))
             return
@@ -1247,6 +1282,8 @@ class ChannelSession:
             folders.extend(folder.resolve() for folder, _ in scope.git_segments(command, self.identity.workspace))
             roots = lease_roots(self.identity)
             roots += [Path(scope) for scopes in self.held.values() for scope in scopes]
+            # Scratch output (a dev-server log, a test report) is read from the temp folder.
+            roots += [Path(tempfile.gettempdir()).resolve(), Path('/tmp').resolve()]
             outside = next((folder for folder in folders if not _inside(folder, roots)), None)
             if outside is not None:
                 raise ModelError('LEASE_SCOPE_MISMATCH',

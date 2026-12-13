@@ -141,7 +141,8 @@ def test_a_teammate_turn_that_failed_goes_back_to_the_manager():
         decision = manager.on_outcome(outcome('test', 'ai_test', status=status, error_code=code))
         assert step(decision) == (Action.HANDOFF, ('ai_mgr',), 'manage') and code in decision.note
     # The Manager's own failure, a cancel and a question follow the usual handling.
-    assert manager.on_outcome(outcome('manage', 'ai_mgr', status='failed', error_code='x')).action != Action.HANDOFF
+    again = manager.on_outcome(outcome('manage', 'ai_mgr', status='blocked', error_code='MANAGER_PUBLISH_FAILED'))
+    assert step(again) == (Action.HANDOFF, ('ai_mgr',), 'manage')   # the Manager tries again
     assert manager.on_outcome(outcome('code', 'ai_code', status='cancelled')).action != Action.HANDOFF
     assert manager.on_outcome(outcome('code', 'ai_code', status='blocked', decision_id='q1')).action == \
         Action.REQUEST_USER_INPUT

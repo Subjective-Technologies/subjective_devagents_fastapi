@@ -21,7 +21,7 @@ implementation owner) instead of being refused: one owner does the whole task he
 from .models import (
     Action, ExecutionPolicy, SchedulerChoice, SchedulerDecision, SchedulerError, SchedulerMetadata, SchedulerParameter,
 )
-from .simple_v1 import SimpleV1
+from .simple_v1 import SimpleV1, relaunch
 
 
 def _turn_hooks(identity, parameters=None):
@@ -51,6 +51,11 @@ class LedgerV1(SimpleV1):
         publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True,
         turn_hooks=_turn_hooks, autonomous=True,
     )
+
+    def on_outcome(self, result):
+        assignment = result.assignment
+        again = relaunch(result, getattr(assignment, 'agent_id', None), 'build')
+        return again or super().on_outcome(result)
 
     def start(self, request):
         try:

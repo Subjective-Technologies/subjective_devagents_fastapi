@@ -74,3 +74,15 @@ def test_a_chat_with_file_locks_on_still_needs_a_lease(tmp_path):
     with pytest.raises(ModelError) as refused:
         session.guard('Write', {'file_path': identity.workspace + '/note.txt'})
     assert refused.value.code == 'WRITE_LEASE_REQUIRED'
+
+
+def test_cd_to_a_variable_set_to_a_literal_path_in_the_same_command(tmp_path):
+    """2026-12-13: `W=/path && cd "$W"` was refused as a non-literal working directory."""
+    from subjective_devagents_fastapi.channel_coordination import bash_workdir
+    target = tmp_path / 'repo'
+    target.mkdir()
+    assert bash_workdir(f'W={target} && cd "$W" && git status', tmp_path) == str(target)
+    assert bash_workdir(f'export W={target}; cd ${{W}}/. && ls', tmp_path) == str(target)
+    for command in ('cd $HOME && ls', 'W=$(pwd) && cd $W && ls', f'W={target} cd $W'):
+        with pytest.raises(ModelError):
+            bash_workdir(command, tmp_path)

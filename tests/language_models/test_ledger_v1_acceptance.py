@@ -62,6 +62,10 @@ SCRIPTS = {
         (lambda m: 'Ledger recorded' in last_tool(m), 'Done.'),
         (None, 'Done.'),
         (None, 'Done.'),
+        # The blocked step is relaunched with a fresh turn instead of stopping the task.
+        (lambda m: 'previous attempt ended without finishing (LEDGER_STALLED)' in last_user(m), ('Ledger', PLAN)),
+        (lambda m: 'Ledger recorded' in last_tool(m), ('Write', {'file_path': 'value.txt', 'content': 'after\n'})),
+        (lambda m: 'Wrote' in last_tool(m), 'Fixed: value is after.'),
     ],
     'question': [
         (None, ('Read', {'file_path': 'value.txt'})),
@@ -121,7 +125,8 @@ def test_ledger_v1_plans_builds_and_runtime_verifies(tmp_path, monkeypatch, scen
             result = journal.mutate(session.binding['channel_id'], session.actor, json.loads(json.dumps(payload)))
         except ApiError as error:
             raise ModelError(error.code, error.message) from None
-        session._state = result['state']
+        if 'state' in result:  # an activity ping is answered without the state
+            session._state = result['state']
         return result
 
     monkeypatch.setattr(ChannelSession, 'call', callback)
@@ -193,14 +198,25 @@ def test_ledger_v1_plans_builds_and_runtime_verifies(tmp_path, monkeypatch, scen
         assert chosen['agents']['ai_coder']['mode'] == 'write'
         journal.mutate(channel, 'owner', {**request, '_scheduler_plan': chosen}, human=True)
         asyncio.run(queue.tick())
-        for _ in range(400):
+        attempts = 2 if scenario == 'stalled' else 1
+        for step in range(400):
             state = journal.snapshot(channel)
-            if state['dispatches'] and all(item['status'] in {'COMPLETED', 'FAILED', 'BLOCKED'}
-                                           for item in state['dispatches'].values()):
+            if len(state['dispatches']) >= attempts and all(
+                    item['status'] in {'COMPLETED', 'FAILED', 'BLOCKED'} for item in state['dispatches'].values()):
                 break
+            if step % 8 == 7:
+                asyncio.run(queue.tick())  # starts a relaunched attempt
             time.sleep(0.025)
         asyncio.run(queue.tick())
-        item, = state['dispatches'].values()
+        items = sorted(state['dispatches'].values(), key=lambda entry: entry.get('created') or '')
+        if scenario == 'stalled':
+            first = items[0]
+            assert first['status'] == 'BLOCKED', first
+            stalled = json.loads(db.query_one('SELECT result FROM coordination_jobs WHERE dispatch_id=?',
+                                              (first['id'],))['result'])['text']
+            assert 'BLOCKED: no progress after re-planning.' in stalled and '[FAIL] value' in stalled
+            assert 'Re-planned: try again' in stalled
+        item = items[-1]
         assert not script, f'unused script steps: {script}'
         assert item['scheduler'] == {'id': 'ledger_v1', 'version': '1.0.0'}
         job = db.query_one('SELECT result FROM coordination_jobs WHERE dispatch_id=?', (item['id'],))
@@ -212,10 +228,9 @@ def test_ledger_v1_plans_builds_and_runtime_verifies(tmp_path, monkeypatch, scen
             assert (workspace / 'value.txt').read_text() == 'after\n'
             assert f'[pass] value: value.txt is exactly after (`{CHECK}`)' in text
         elif scenario == 'stalled':
-            assert item['status'] == 'BLOCKED', item
-            assert state['task']['scheduler_outcome'] == 'blocked'
-            assert 'BLOCKED: no progress after re-planning.' in text and '[FAIL] value' in text
-            assert 'Re-planned: try again' in text
+            assert len(items) == 2 and item['status'] == 'COMPLETED', [entry['status'] for entry in items]
+            assert state['task']['scheduler_outcome'] == 'completed'
+            assert (workspace / 'value.txt').read_text() == 'after\n'
         else:
             assert item['status'] == 'COMPLETED', item
             assert 'value.txt says before.' in text and 'Ledger (Plan' not in text
