@@ -325,6 +325,9 @@ class LanguageModel:
         if getattr(coordination, "direct_execution", False):
             clock.coordination = getattr(coordination, "call_stats", {}) or {}
             report = coordination.direct_report(result.status, result.error_code)
+            if result.status == "completed" and getattr(coordination, "deploy_failed", False):
+                # Pushed, but CI failed and nothing went live (TAGGY-3586, 2026-12-13): not done.
+                result = replace(result, status="failed", error_code="ci_failed")
             # Where the time went, so a slow turn shows its bottleneck in the chat itself.
             report += "\n" + clock.line()
             result = replace(result, text=(result.text + "\n\n" if result.text else "") + report)

@@ -102,6 +102,7 @@ _GITHUB_REMOTE = re.compile(r'(?:git@github\.com:|(?:ssh://git@|https://(?:[^/@]
 _ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 _STAMP = re.compile(r'^\d{4}-\d\d-\d\dT[\d:.]+Z ')
 CI_FAILED = {'failure', 'timed_out', 'startup_failure'}
+NOT_DEPLOYED = 'NOT DEPLOYED: the CI run'
 CI_EXCERPT_LINES = 25
 CI_EXCERPT_CHARS = 2500
 
@@ -203,7 +204,7 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
         if _same(live, sha):
             lines.append(f'{name} live at {sha[:12]} ({url})')
         elif key in failures:
-            lines.append(f'{name} NOT DEPLOYED: the CI run for {sha[:12]} failed, so {url} still serves '
+            lines.append(f'{name} {NOT_DEPLOYED} for {sha[:12]} failed, so {url} still serves '
                          f'{(live or "an older build")[:12]}. Fix the failure and push again.\n{failures[key]}')
         elif live:
             lines.append(f'{name} not live yet: {url} serves {live[:12]}, the push was {sha[:12]}')

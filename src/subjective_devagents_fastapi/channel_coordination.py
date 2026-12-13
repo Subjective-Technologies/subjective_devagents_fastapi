@@ -1093,8 +1093,11 @@ class ChannelSession:
         if self.direct_deploys:
             from . import deploy_check
             try:
-                deployment = '; '.join(deploy_check.verify(self.direct_deploys, sleep=self._deploy_wait_sleep,
-                                                           ci=self._ci_status))
+                lines = deploy_check.verify(self.direct_deploys, sleep=self._deploy_wait_sleep, ci=self._ci_status)
+                # A push whose CI failed is not finished work: the turn ends failed (ci_failed) so
+                # the strategy relaunches the agent with these error lines in front of it.
+                self.deploy_failed = any(deploy_check.NOT_DEPLOYED in line for line in lines)
+                deployment = '; '.join(lines)
             except Exception:
                 log.exception('Deployment check failed dispatch=%s', self.binding.get('dispatch_id'))
         return (f"Execution record (runtime)\nExecution: {implementation}{failure}\nTests: {tests}\n"

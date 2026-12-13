@@ -170,3 +170,14 @@ def test_the_deployment_wait_keeps_the_dispatch_alive(repo, monkeypatch):  # noq
     session._last_touch = clock[0]
     session._deploy_wait_sleep(3.5)
     assert len(sent) == 3 and clock[0] == 103.5
+
+
+def test_a_push_whose_ci_failed_is_not_reported_as_done(repo, monkeypatch):  # noqa: F811
+    session = session_for(repo, OwnershipJournal())
+    session.direct_deploys = [('dashboard', URL, 'commit', SHA)]
+    session.direct_deploy_repos = {SHA: 'Acme/dash'}
+    monkeypatch.setattr(session, '_ci_status', lambda sha: ('failed', 'CI failed: workflow Pipeline\nboom'))
+    monkeypatch.setattr(deploy_check, 'live_commit', lambda url, field: OLD)
+    report = session.direct_report('completed')
+    assert session.deploy_failed is True
+    assert f'dashboard NOT DEPLOYED: the CI run for {SHA[:12]} failed' in report and 'boom' in report
