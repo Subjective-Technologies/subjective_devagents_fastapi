@@ -22,7 +22,8 @@ STAGE_SYSTEM = {
         "Crew stage PLAN: you are the Planner. Read the code; do not change any file. Reply with a spec "
         "the team can execute: Goal; Acceptance criteria, numbered, each with a check command that exits 0 "
         "only when it holds (the project's own tests or a precise assertion, run from the workspace); Files "
-        "to change and why; Risks. If only the person can decide something that blocks the plan, use AskUser. "
+        "to change and why; Risks. Nobody answers questions during the task: where the request leaves a choice "
+        "open, pick what fits it and the existing code and list it under Assumptions. "
         "End with one line: `HANDOFF: test` (new tests first) or `HANDOFF: build` (too small for new tests). "
         "When the change is already built in the workspace and the person only asks to finish or publish it "
         "(commit, push, deploy), do not plan new work: end with `HANDOFF: review`."),

@@ -15,7 +15,8 @@ fills the Manager, Coder, Tester and Logs agent from the company's AI users.
 import re
 
 from .models import (
-    Action, ExecutionOutcome, ExecutionPolicy, SchedulerDecision, SchedulerMetadata, SchedulerParameter, TaskRequest,
+    Action, ExecutionOutcome, ExecutionPolicy, SchedulerChoice, SchedulerDecision, SchedulerMetadata,
+    SchedulerParameter, TaskRequest,
 )
 from .simple_v1 import SimpleV1
 
@@ -45,7 +46,7 @@ def _policy(stage, assignment=None):
     return ExecutionPolicy(
         guard_coder_scoping=False, auto_acquire_write=stage != MANAGE, fixed_deadline=True,
         publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True, outcome_reply=True,
-        turn_hooks=factory)
+        turn_hooks=factory, autonomous=stage != DIRECT)
 
 
 class ManagerV1:
@@ -67,6 +68,12 @@ class ManagerV1:
             SchedulerParameter(
                 'logs', 'Logs agent', 'agent', 'Reads service logs, telemetry and deployment status for the Manager '
                 '(loginspector_agent, observability_agent or incident_agent).'),
+            SchedulerParameter(
+                'publish', 'Publish', 'choice', 'What "done" includes. The runtime checks the task folder before the '
+                'Manager answers the person; a push to main starts the repository\'s CI deploy.', default='push',
+                choices=(SchedulerChoice('off', 'Leave the changes uncommitted'),
+                         SchedulerChoice('commit', 'Commit'),
+                         SchedulerChoice('push', 'Commit and push to main'))),
         ),
     )
     execution_policy = _policy(MANAGE)
@@ -98,6 +105,9 @@ class ManagerV1:
         return SimpleV1().start(request)
 
     def on_outcome(self, result: ExecutionOutcome) -> SchedulerDecision:
+        failed_worker = self._failed_worker(result)
+        if failed_worker:
+            return failed_worker
         if result.decision_id or result.error_code in SimpleV1.RESUMABLE or result.status != 'completed':
             return SimpleV1().on_outcome(result)
         assignment = result.assignment
@@ -120,3 +130,26 @@ class ManagerV1:
                                      note='The Manager gave you the work above. Do it, then report back to the Manager.')
         return SchedulerDecision(Action.HANDOFF, (manager,), stage=MANAGE,
                                  note='Your teammate reported back. Check the report and decide the next step.')
+
+    # A teammate's turn that ended without a report (a timeout, a provider error, a block) goes
+    # back to the Manager, who decides: retry with smaller steps, another teammate, or without it
+    # (2026-12-13: the Selenium agent's 30-minute timeout ended the whole MCP grid task).
+    WORKER_FAILURES = {'failed', 'timed_out', 'blocked'}
+
+    def _failed_worker(self, result):
+        assignment = result.assignment
+        if (not assignment or result.decision_id or result.error_code in SimpleV1.RESUMABLE
+                or result.status not in self.WORKER_FAILURES):
+            return None
+        parameters = dict(assignment.parameters)
+        members = {agent for agent, _names in assignment.roster}
+        manager = parameters.get('manager') if parameters.get('manager') in members else None
+        stage = assignment.stage or MANAGE
+        if not manager or assignment.agent_id == manager or stage in (MANAGE, DIRECT):
+            return None
+        reason = result.error_code or result.status
+        return SchedulerDecision(
+            Action.HANDOFF, (manager,), stage=MANAGE,
+            note=(f'Your teammate\'s turn ended without a report ({reason}). Its messages above show how far it '
+                  'got. Decide the next step: give it the remaining work again in smaller steps (a server or '
+                  'watcher must run in the background), give it to another teammate, or finish without it.'))

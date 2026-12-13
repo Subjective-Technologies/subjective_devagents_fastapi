@@ -138,6 +138,9 @@ class ExecutionPolicy:
     # Optional per-turn hooks factory ((identity, chat strategy settings) -> hooks object) that the agent loop consults;
     # None for every scheduler that does not supply one, so their turns run unchanged.
     turn_hooks: object = None
+    # The task runs to the end without the person: AskUser gets "decide yourself" instead of
+    # stopping the task on a question (authorization questions still go to the person).
+    autonomous: bool = False
 
 
 class SchedulerError(ValueError):

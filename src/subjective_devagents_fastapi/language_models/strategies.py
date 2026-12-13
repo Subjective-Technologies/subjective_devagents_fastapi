@@ -530,6 +530,32 @@ def retry_after_seconds(headers, body: str = "") -> float | None:
         return None
     return seconds if seconds > 0 else None
 CUT_OFF_KEEP_CHARS = 2000
+# One tool call may run this long; past it the command is stopped and the agent is told, so a
+# dev server started in the foreground costs minutes, not the whole turn (2026-12-13: a Selenium
+# agent's `npx vite` ran until the 30-minute turn deadline and the task failed as tool_timed_out).
+TOOL_CALL_SECONDS = float(os.environ.get("API_AGENT_TOOL_CALL_SECONDS", "900") or 900)
+TOOL_CALL_TIMEOUT_NOTICE = (
+    "Error: TOOL_CALL_TIMED_OUT: the command ran {seconds} s and was stopped (the limit for one tool call). "
+    "A command that does not exit by itself (a dev server, a watcher, a tail -f) must run in the background "
+    "with its output in a file, for example `nohup npx vite --port 5197 > /tmp/vite.log 2>&1 &`; then poll it "
+    "(`curl`, `tail /tmp/vite.log`) and stop it when you are done. Split long work into shorter commands.")
+# Directories Grep never searches: dependencies, build output and other worktrees. A plain
+# `grep -rn` over a worktree with node_modules took 2-3 minutes a call (2026-12-13).
+GREP_EXCLUDED_DIRS = ("node_modules", ".git", ".worktrees", ".venv", "venv", "__pycache__", "dist", "build",
+                      ".next", ".turbo", ".cache", "coverage", ".pytest_cache", ".mypy_cache")
+# A reply with no tool call and no text (or not finished with "stop"): asked again this many
+# times before the turn fails as incomplete_provider_output (2026-12-13: one empty Sonnet reply
+# ended a Coder turn after 47 good steps).
+MAX_EMPTY_REPLIES = 2
+EMPTY_REPLY_NOTICE = ("Your last reply was empty: it had no text and no tool call. Continue the task: make the "
+                      "next tool call, or, when the work is done and verified, write your final report.")
+# Autonomous strategies (Plan, Build, Verify; Crew; Manager Strategy) do not stop the task to ask
+# the person: the agent decides and says what it assumed.
+AUTONOMOUS_ASK_REPLY = (
+    "Nobody answers questions while this task runs: the person expects the task done, committed, pushed and "
+    "deployed without further input. Decide yourself: pick the option that best fits the request and the "
+    "existing code, keep it simple and reversible, state the assumption in your report, and continue.")
+AUTHORIZATION_CATEGORIES = {"SECURITY_AUTHORIZATION", "DESTRUCTIVE_ACTION_AUTHORIZATION"}
 CUT_OFF_NOTICE = ("Your last reply was cut off at the model's output limit, so none of it ran and no tool "
                   "call was made. Work in smaller steps: change a large file with several Edit calls or "
                   "write it in parts, and keep each reply short.")
@@ -589,7 +615,9 @@ CODER_SCOPING_READ_SECONDS = 20
 
 AGENT_TOOLS = {
     "Bash": {"type": "function", "function": {
-        "name": "Bash", "description": "Run a shell command in the workspace and return its stdout/stderr.",
+        "name": "Bash", "description": "Run a shell command in the workspace and return its stdout/stderr. One "
+                "command may run at most 15 minutes; start servers and watchers in the background with their "
+                "output in a file (nohup ... > /tmp/x.log 2>&1 &).",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string", "description": "The shell command to execute."}},
             "required": ["command"]}}},
@@ -609,7 +637,8 @@ AGENT_TOOLS = {
             "file_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}},
             "required": ["file_path", "old_string", "new_string"]}}},
     "Grep": {"type": "function", "function": {
-        "name": "Grep", "description": "Search file contents under the workspace for a regular expression.",
+        "name": "Grep", "description": "Search file contents under the workspace for a regular expression "
+                "(skips binary files and dependency, build and .git folders such as node_modules).",
         "parameters": {"type": "object", "properties": {
             "pattern": {"type": "string"}, "path": {"type": "string", "description": "Defaults to the workspace root."}},
             "required": ["pattern"]}}},
@@ -1174,7 +1203,9 @@ def execute_agent_tool(name: str, arguments: dict, identity, transport: ProcessT
         if not pattern:
             return "Error: pattern is required."
         path = str(arguments.get("path") or ".").strip() or "."
-        return _run_bounded(("grep", "-rn", "-E", "--", pattern, path), "", identity, transport, cancelled, timeout)
+        excluded = tuple(f"--exclude-dir={name}" for name in GREP_EXCLUDED_DIRS)
+        return _run_bounded(("grep", "-rnI", "-E", *excluded, "--", pattern, path), "", identity, transport, cancelled,
+                            timeout)
     if name == "Glob":
         pattern = str(arguments.get("pattern") or "")
         if not pattern:
@@ -1462,7 +1493,7 @@ class ApiAgent(ModelStrategy):
 
         seen_reads: dict[str, int] = {}
         excluded_rounds, excluded_seconds = 0, 0.0
-        cut_off_replies = 0
+        cut_off_replies = empty_replies = 0
         rate_limit_waits = 0
         for _ in range(MAX_TOOL_ROUNDS):
             progress["rounds"] += 1
@@ -1642,6 +1673,16 @@ class ApiAgent(ModelStrategy):
                 if user_decision:
                     return ModelResult("blocked", "[COORDINATION] CLASSIFIED_DECISION_REQUIRED: use AskUser with decision ID/category, or record internal discovery.")
                 if finish_reason != "stop" or not isinstance(text, str) or not text.strip():
+                    if empty_replies < MAX_EMPTY_REPLIES and finish_reason not in {"length", "max_tokens"}:
+                        # An empty or unfinished reply (no text, no tool call) ran nothing: ask again
+                        # instead of failing a turn that was making progress.
+                        empty_replies += 1
+                        emit("activity", {"text": f"The model's reply was empty (finish: {finish_reason or 'none'}); "
+                                                  "asking it to continue"})
+                        messages.pop()
+                        messages.append({"role": "user", "content": EMPTY_REPLY_NOTICE})
+                        continue
+                    emit("activity", {"text": f"The model's reply was incomplete (finish: {finish_reason or 'none'})"})
                     return ModelResult("failed", error_code="incomplete_provider_output")
                 if hooks:
                     def run_check(command, seconds):
@@ -1725,7 +1766,7 @@ class ApiAgent(ModelStrategy):
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             return scoping_limit()
-                tool_timeout = remaining
+                tool_timeout = min(remaining, TOOL_CALL_SECONDS)
                 if scoping and name == "Read":
                     scoping_stats["file_reads"] += 1
                 elif scoping and name in {"Grep", "Glob"}:
@@ -1751,6 +1792,12 @@ class ApiAgent(ModelStrategy):
                                           # The reason, not just the code: the journal could say
                                           # a tool was blocked but never why.
                                           "reason": short(result_text.split("\n", 1)[0][7:], 1200)})
+                if (isinstance(result_text, ModelResult) and result_text.error_code == "tool_timed_out"
+                        and tool_timeout < remaining and not cancelled()):
+                    # Only this command hit its own limit; the turn has time left, so the agent
+                    # hears about it and carries on (a foreground dev server, a hung test).
+                    emit("activity", {"text": f"{name} stopped after {round(tool_timeout)} s (one tool call's limit)"})
+                    result_text = TOOL_CALL_TIMEOUT_NOTICE.format(seconds=round(tool_timeout))
                 if isinstance(result_text, ModelResult):
                     if direct and result_text.status == "blocked":
                         self._checkpoint(progress, request, "user_input" if coordination.pending_user_decision else "blocked")
@@ -1973,6 +2020,13 @@ class ApiAgent(ModelStrategy):
                             return coordination.report_direct_blocker(data)
                     return coordination.tool(operation, data)
                 if name == "AskUser":
+                    policy = getattr(coordination, "execution_policy", None)
+                    if (getattr(policy, "autonomous", False)
+                            and str(arguments.get("category") or "") not in AUTHORIZATION_CATEGORIES):
+                        # The strategy runs the task to the end without the person (2026-12-13: a
+                        # Coder's question stopped the right-click task for good after 11 minutes).
+                        emit("activity", {"text": "Question answered by the strategy: decide and continue"})
+                        return AUTONOMOUS_ASK_REPLY
                     text = coordination.ask(arguments)
                     if getattr(coordination, 'direct_execution', False):
                         return (ModelResult("blocked", text) if coordination.pending_user_decision

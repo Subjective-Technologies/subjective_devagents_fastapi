@@ -1,6 +1,7 @@
 """ApiAgent: the tool-executing replacement for the CLI drivers, over real HTTP and pipes."""
 from dataclasses import replace
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1147,3 +1148,95 @@ def test_claude_steps_are_sent_with_a_bounded_reasoning_effort(request_data, mon
         identity = replace(request_data.identity, api_base_url=proxy.url, provider="claude")
         ApiAgent().run(replace(request_data, identity=identity), lambda *_: None, lambda: False)
     assert "reasoning_effort" not in proxy.requests[0][2]
+
+
+def test_an_empty_reply_is_asked_again_instead_of_failing_the_turn(request_data, monkeypatch):
+    """2026-12-13: one empty Sonnet reply (no text, no tool call) ended a Coder turn after 47
+    good steps as incomplete_provider_output. It ran nothing: ask again and continue."""
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call("1", "Bash", command="echo hi")]),
+        completion(content=""),
+        completion(content="Done."),
+    ]) as proxy:
+        request = replace(request_data, identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "completed" and result.text == "Done."
+    third = proxy.requests[2][2]["messages"]
+    assert third[-1]["role"] == "user" and "was empty" in third[-1]["content"]
+    assert third[-2]["role"] == "tool"   # the empty assistant reply is not sent back
+
+
+def test_empty_replies_again_and_again_still_fail(request_data, monkeypatch):
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    with ScriptedProxy([completion(content="") for _ in range(4)]) as proxy:
+        request = replace(request_data, identity=replace(request_data.identity, api_base_url=proxy.url))
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "failed" and result.error_code == "incomplete_provider_output"
+    assert len(proxy.requests) == 3
+
+
+def test_one_command_past_its_own_limit_is_stopped_and_the_turn_goes_on(request_data, monkeypatch):
+    """2026-12-13: a Selenium agent started `npx vite` in the foreground; it ran until the
+    30-minute turn deadline and the task failed as tool_timed_out."""
+    from subjective_devagents_fastapi.language_models import strategies
+
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    monkeypatch.setattr(strategies, "TOOL_CALL_SECONDS", 1.0)
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call("1", "Bash", command="sleep 30")]),
+        completion(content="Started it in the background instead."),
+    ]) as proxy:
+        request = replace(request_data, timeout=20,
+                          identity=replace(request_data.identity, api_base_url=proxy.url))
+        started = time.monotonic()
+        result = ApiAgent().run(request, lambda *_: None, lambda: False)
+    assert result.status == "completed" and time.monotonic() - started < 15
+    tool_message = proxy.requests[1][2]["messages"][-1]
+    assert tool_message["role"] == "tool" and "TOOL_CALL_TIMED_OUT" in tool_message["content"]
+    assert "nohup" in tool_message["content"]
+
+
+def test_grep_skips_dependency_folders(request_data, monkeypatch):
+    workspace = request_data.identity.workspace
+    os.makedirs(os.path.join(workspace, "src"))
+    os.makedirs(os.path.join(workspace, "node_modules", "pkg"))
+    with open(os.path.join(workspace, "src", "app.ts"), "w") as handle:
+        handle.write("const needle = 1;\n")
+    with open(os.path.join(workspace, "node_modules", "pkg", "index.js"), "w") as handle:
+        handle.write("var needle = 2;\n")
+    monkeypatch.setenv("TEST_AGENT_KEY", "fixture-key")
+    with ScriptedProxy([
+        completion(tool_calls=[tool_call("1", "Grep", pattern="needle")]),
+        completion(content="Found it."),
+    ]) as proxy:
+        request = replace(request_data, identity=replace(request_data.identity, api_base_url=proxy.url))
+        ApiAgent().run(request, lambda *_: None, lambda: False)
+    found = proxy.requests[1][2]["messages"][-1]["content"]
+    assert "app.ts" in found and "node_modules" not in found
+
+
+def test_an_autonomous_strategy_answers_askuser_with_decide_yourself(request_data):
+    """2026-12-13: a Plan, Build, Verify Coder asked a question and the task waited for the
+    person for good. Autonomous strategies answer it; authorization questions still go out."""
+    from types import SimpleNamespace
+
+    from subjective_devagents_fastapi.language_models.strategies import AUTONOMOUS_ASK_REPLY
+    from subjective_devagents_fastapi.schedulers.models import ExecutionPolicy
+
+    asked = []
+    coordination = SimpleNamespace(
+        execution_policy=ExecutionPolicy(autonomous=True), direct_execution=True, pending_user_decision='q-1',
+        ask=lambda arguments: asked.append(arguments) or '[COORDINATION] Pending decision: q-1',
+        activity=lambda _name: None)
+    tools = {"AskUser": {}}
+
+    def call(**arguments):
+        return ApiAgent._dispatch({"id": "1", "function": {"name": "AskUser", "arguments": json.dumps(arguments)}},
+                                  tools, request_data.identity, None, lambda: False, 5, lambda *_: None,
+                                  coordination=coordination)
+
+    assert call(question="Which menu style?") == AUTONOMOUS_ASK_REPLY and not asked
+    blocked = call(question="Delete the production table?", category="DESTRUCTIVE_ACTION_AUTHORIZATION",
+                   decision_id="drop-1")
+    assert asked and getattr(blocked, "status", None) == "blocked"

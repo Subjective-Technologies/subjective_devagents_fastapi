@@ -45,7 +45,7 @@ def _policy(stage):
     return ExecutionPolicy(
         guard_coder_scoping=False, auto_acquire_write=stage in {'test', 'build', 'ship'}, fixed_deadline=True,
         publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True, outcome_reply=True,
-        turn_hooks=_hooks(stage))
+        turn_hooks=_hooks(stage), autonomous=True)
 
 
 POLICIES = {stage: _policy(stage) for stage in SLOTS}

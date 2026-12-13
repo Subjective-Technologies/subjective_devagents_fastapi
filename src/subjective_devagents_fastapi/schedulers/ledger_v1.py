@@ -49,7 +49,7 @@ class LedgerV1(SimpleV1):
     execution_policy = ExecutionPolicy(
         guard_coder_scoping=False, auto_acquire_write=True, fixed_deadline=True,
         publish_task_workspace=False, parse_legacy_reply=False, direct_prompt=True,
-        turn_hooks=_turn_hooks,
+        turn_hooks=_turn_hooks, autonomous=True,
     )
 
     def start(self, request):

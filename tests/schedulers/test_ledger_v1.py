@@ -103,11 +103,12 @@ def test_outcomes_match_direct_llm(outcome, action):
     assert LedgerV1().on_outcome(outcome).action == action == SimpleV1().on_outcome(outcome).action
 
 
-def test_policy_differs_from_direct_llm_only_by_turn_hooks():
+def test_policy_differs_from_direct_llm_only_by_turn_hooks_and_running_without_the_person():
     from dataclasses import replace
     ledger, direct = LedgerV1.execution_policy, SimpleV1.execution_policy
     assert ledger.turn_hooks is not None and direct.turn_hooks is None
-    assert replace(ledger, turn_hooks=None) == direct
+    assert ledger.autonomous and not direct.autonomous
+    assert replace(ledger, turn_hooks=None, autonomous=False) == direct
     assert isinstance(ledger.turn_hooks(type('Identity', (), {'workspace': '/w'})()), LedgerTurn)
 
 
