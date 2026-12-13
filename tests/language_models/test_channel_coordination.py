@@ -10,6 +10,13 @@ from subjective_devagents_fastapi.language_models.contracts import ModelError
 from test_api_agent import ScriptedProxy, completion, tool_call
 
 
+@pytest.fixture(autouse=True)
+def file_locks_on(monkeypatch):
+    """These tests cover the Coordination write leases: the chat has Options -> File locks on."""
+    from subjective_devagents_fastapi.channel_coordination import ChannelSession
+    monkeypatch.setattr(ChannelSession, 'locks_enabled', lambda self: True)
+
+
 class Journal:
     def __init__(self):
         self.calls=[];self.revoked=False

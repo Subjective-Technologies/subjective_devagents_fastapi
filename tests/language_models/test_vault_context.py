@@ -26,6 +26,13 @@ TOKEN = 'github_pat_fixture_only_0123456789'
 
 
 @pytest.fixture(autouse=True)
+def file_locks_on(monkeypatch):
+    """These tests cover the Coordination write leases: the chat has Options -> File locks on."""
+    from subjective_devagents_fastapi.channel_coordination import ChannelSession
+    monkeypatch.setattr(ChannelSession, 'locks_enabled', lambda self: True)
+
+
+@pytest.fixture(autouse=True)
 def local_vault(monkeypatch, tmp_path):
     monkeypatch.setenv('COORDINATION_COMPANY_ID', COMPANY)
     monkeypatch.setenv('SUBJECTIVE_KEY_VAULT_DB', str(tmp_path / 'vault' / 'key_vault.sqlite3'))

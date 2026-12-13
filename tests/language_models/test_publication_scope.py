@@ -12,6 +12,13 @@ from test_channel_coordination import Journal
 from test_api_agent import ScriptedProxy, completion, tool_call
 
 
+@pytest.fixture(autouse=True)
+def file_locks_on(monkeypatch):
+    """These tests cover the Coordination write leases: the chat has Options -> File locks on."""
+    from subjective_devagents_fastapi.channel_coordination import ChannelSession
+    monkeypatch.setattr(ChannelSession, 'locks_enabled', lambda self: True)
+
+
 class OwnershipJournal(Journal):
     def __init__(self):
         super().__init__()

@@ -909,7 +909,7 @@ class ChannelSession:
             if self.delegation:
                 self.delegation.update(dispatch_id=self.binding['dispatch_id'], instance_id=self.binding['instance_id'])
         self.activity()
-        if identity.sandbox == 'workspace-write' and self.recoverable_leases(same_agent=True):
+        if identity.sandbox == 'workspace-write' and self.locks_enabled() and self.recoverable_leases(same_agent=True):
             recovered = json.loads(self.tool('recover_task_lease', {}))
             if recovered.get('leases'):
                 self.lease_id = recovered['leases'][0]['id']
@@ -1256,6 +1256,13 @@ class ChannelSession:
             self.call('privilege', **self.privilege)
         if self.identity.ssh_host:
             raise ModelError('remote_scope_unverified', 'Remote execution scopes are not verified')
+        if not self.locks_enabled():
+            # File locks are off for this chat: the write runs without a lease. Publication
+            # (which commits may be pushed) is still checked.
+            self.last_check = time.monotonic()
+            if name == 'Bash':
+                self.check_publication(command, runner=runner)
+            return
         # Bash runs in a leading `cd <dir>` or `--prefix <dir>`, otherwise the workspace root.
         # A lease on that directory is enough. Do not demand a lease on the whole workspace.
         if name == 'Bash':
@@ -1307,6 +1314,14 @@ class ChannelSession:
             self.check_publication(command, runner=runner)
 
     _DEAD_LEASE = {'LEASE_RECOVERY_REQUIRED', 'LEASE_NOT_FOUND', 'LEASE_OWNER_MISMATCH'}
+
+    def locks_enabled(self):
+        """Options -> File locks, a per-chat setting the person turns on (off by default).
+
+        Off: writes need no Coordination write lease. Every task has its own folder and one
+        agent writes at a time, and in a week of turns the lease never caught two writers on
+        the same files; it only failed finished turns (2026-12-13)."""
+        return bool((self._state or {}).get('write_locks'))
 
     def _hold(self, lease):
         if isinstance(lease, dict) and lease.get('id') and lease.get('mode', 'write') == 'write':
@@ -1430,7 +1445,7 @@ class ChannelSession:
                              'git -C <repo> push origin HEAD:refs/heads/<branch>, or PushWithCompanyCredential '
                              'when the push needs a token (no inline Git configuration)')
         for repo, remote, src, dst in targets:
-            if runner:
+            if runner and self.locks_enabled():
                 checked = self._covering_check(str(repo.resolve()))
                 if checked is None:
                     raise ModelError('WRITE_LEASE_REQUIRED', 'The push repository needs a covering write lease')
@@ -1665,7 +1680,8 @@ class ChannelSession:
                 self._unreachable_since = self._unreachable_since or self.last_check
                 if self.last_check - self._unreachable_since < UNREACHABLE_GRACE:
                     return False
-            if lease and error.code in self._DEAD_LEASE and (lease in getattr(self, 'released', ()) or self.lease_id != lease):
+            if lease and error.code in self._DEAD_LEASE and (lease in getattr(self, 'released', ()) or self.lease_id != lease
+                                                               or not self.locks_enabled()):
                 # The agent released this lease itself (2026-12-13: the Coder released its lease
                 # after committing, the heartbeat already in flight came back LEASE_RECOVERY_REQUIRED
                 # and the finished, committed turn failed as coordination_lease_lost).

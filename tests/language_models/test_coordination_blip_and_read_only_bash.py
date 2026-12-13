@@ -37,6 +37,13 @@ BINDING = {'channel_id': CHANNEL, 'dispatch_id': 'dispatch', 'instance_id': 'ai_
            'workflow_id': 'workflow'}
 
 
+@pytest.fixture(autouse=True)
+def file_locks_on(monkeypatch):
+    """These tests cover the Coordination write leases: the chat has Options -> File locks on."""
+    from subjective_devagents_fastapi.channel_coordination import ChannelSession
+    monkeypatch.setattr(ChannelSession, 'locks_enabled', lambda self: True)
+
+
 def journal_state():
     return {'enabled': True, 'workflow_id': 'workflow', 'workflow_version': 'published',
             'task_family': 'TASK', 'task_revision': '1', 'revision': 1,

@@ -27,6 +27,13 @@ from subjective_devagents_fastapi.language_models.contracts import ModelError
 from subjective_devagents_fastapi.workspace_fence import mutation_fence
 
 
+@pytest.fixture(autouse=True)
+def file_locks_on(monkeypatch):
+    """These tests cover the Coordination write leases: the chat has Options -> File locks on."""
+    from subjective_devagents_fastapi.channel_coordination import ChannelSession
+    monkeypatch.setattr(ChannelSession, 'locks_enabled', lambda self: True)
+
+
 def git(repo, *args):
     return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
