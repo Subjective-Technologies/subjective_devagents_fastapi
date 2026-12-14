@@ -418,7 +418,7 @@ class LedgerTurn:
                 "git submodule foreach --quiet --recursive "
                 "'git status --porcelain --ignore-submodules=all | sed \"s|^|$displaypath: |\"'; } 2>&1); "
                 "if [ -n \"$out\" ]; then echo 'Uncommitted changes:'; echo \"$out\" | head -n 40; exit 1; fi; "
-                + self._new_commit_loop("echo \"$r: committed $(git -C \"$r\" rev-parse --short HEAD)\"") +
+                + self._new_commit_loop("echo \"$r: committed $(git -C \"$r\" rev-parse --short \"$sha\")\"") +
                 "if [ \"$n\" = 0 ]; then echo 'No commit from this task was found.'; exit 1; fi")
 
     def _pushed_check(self) -> str:
@@ -426,17 +426,30 @@ class LedgerTurn:
         return (f"cd {_quote(self.workspace or '.')} && fail=0; "
                 + self._new_commit_loop(
                     "d=$(git -C \"$r\" symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main); "
-                    "git -C \"$r\" fetch -q origin 2>/dev/null; "
-                    "if git -C \"$r\" merge-base --is-ancestor HEAD \"$d\" 2>/dev/null; "
-                    "then echo \"$r: $(git -C \"$r\" rev-parse --short HEAD) is on $d\"; "
-                    "else echo \"$r: $(git -C \"$r\" rev-parse --short HEAD) is not on $d\"; fail=1; fi") +
+                    "git -C \"$r\" fetch -q origin 2>/dev/null || { fail=1; continue; }; "
+                    "if git -C \"$r\" merge-base --is-ancestor \"$sha\" \"$d\" 2>/dev/null; "
+                    "then echo \"$r: $(git -C \"$r\" rev-parse --short \"$sha\") is on $d\"; "
+                    "else echo \"$r: $(git -C \"$r\" rev-parse --short \"$sha\") is not on $d\"; fail=1; fi") +
                 "if [ \"$n\" = 0 ]; then echo 'No commit from this task was found.'; exit 1; fi; exit $fail")
 
     def _new_commit_loop(self, body: str) -> str:
         """Shell loop over the repositories (workspace and submodules) whose HEAD was committed in this task."""
+        from .task_workspace import task_root
+
+        root = task_root(self.workspace) if self.workspace else None
+        if root:
+            # Each task worktree has its own HEAD reflog, including nested clones. Ignore branch creation, fetches
+            # and fast-forwards, which can introduce another task's commits.
+            return (
+                "n=0; for r in . $(git submodule foreach --quiet --recursive 'echo $displaypath'); do "
+                'for sha in $(git -C "$r" reflog show --format="%H %gs" HEAD '
+                r"| sed -nE 's/^([0-9a-f]+) (commit( \([^)]*\))?|rebase \(pick\)): .*/\1/p'); do "
+                'git -C "$r" merge-base --is-ancestor "$sha" HEAD || continue; '
+                'n=$((n+1)); ' + body + '; break; done; done; '
+            )
         return ("n=0; for r in . $(git submodule foreach --quiet --recursive 'echo $displaypath'); do "
                 f"[ \"$(git -C \"$r\" log -1 --format=%ct HEAD 2>/dev/null || echo 0)\" -ge {int(self.started)} ] "
-                "|| continue; n=$((n+1)); " + body + "; done; ")
+                "|| continue; sha=HEAD; n=$((n+1)); " + body + "; done; ")
 
     async def _review(self, text, run, ask, emit, model):
         """One fresh, read-only model call. None means approved (or review unavailable)."""
@@ -502,8 +515,24 @@ class LedgerTurn:
             # --submodule=diff shows the edits inside a submodule (a website folder, say), where
             # a plain diff only says "Subproject commit ...-dirty" and the reviewer sees nothing.
             # Diff from the commit before this task, so changes it already committed stay visible.
-            output = run(f"cd {_quote(top)} && base=$(git rev-list -n1 --before=@{int(self.started)} HEAD 2>/dev/null); "
-                         "git diff \"${base:-HEAD}\" --submodule=diff", 60.0)
+            from .task_workspace import task_root
+
+            if self.workspace and task_root(self.workspace):
+                # Inspect each initialized worktree separately. A stale parent gitlink
+                # can expand into thousands of unrelated lines with --submodule=diff.
+                command = (
+                    "git diff HEAD --ignore-submodules=all; "
+                    "git reflog show --format='%H %gs' HEAD | "
+                    r"sed -nE 's/^([0-9a-f]+) (commit( \([^)]*\))?|rebase \(pick\)): .*/\1/p' | "
+                    "sort -u | while read -r sha; do "
+                    'git merge-base --is-ancestor "$sha" HEAD && '
+                    'git show --format= --ignore-submodules=all "$sha"; done'
+                )
+                output = run(f"cd {_quote(top)} && {{ {command}; "
+                             f"git submodule foreach --quiet --recursive {_quote(command)}; }}", 60.0)
+            else:
+                output = run(f"cd {_quote(top)} && base=$(git rev-list -n1 --before=@{int(self.started)} HEAD 2>/dev/null); "
+                             "git diff \"${base:-HEAD}\" --submodule=diff", 60.0)
             if not isinstance(output, ModelResult) and not output.startswith("Error:"):
                 parts.append(f"# {top}\n{output}")
             created = run(f"cd {_quote(top)} && {{ git ls-files --others --exclude-standard; "
