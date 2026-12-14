@@ -186,6 +186,56 @@ def test_direct_execution_attributes_a_commit_made_with_git_c(repo):
     assert session.direct_commits == [head]
 
 
+def test_commit_through_a_variable_repository_path_is_owned(repo):
+    """`git -C "$REPO" commit` names the repository only at runtime.
+
+    The literal path parser then looks at the workspace root, whose HEAD did not move,
+    so the nested commit stayed unowned and its push was refused as
+    PUBLICATION_SCOPE_CONFLICT (TAGGY-3589, TAGGY-3591).
+    """
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+    nested = repo / 'virtuaglass_app'
+    run(repo, 'git', 'clone', '-q', str(repo), str(nested))
+    for key, value in (('user.email', 'agent@example.invalid'), ('user.name', 'Agent'), ('commit.gpgsign', 'false')):
+        run(nested, 'git', 'config', key, value)
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    session.scheduler = SimpleV1()
+    session.identity = replace(session.identity, workspace=str(repo))
+    assert session.direct_execution
+    command = 'REPO=virtuaglass_app && git -C "$REPO" commit --allow-empty -qm "nested fix"'
+    session.check_publication(command)
+    run(repo, 'sh', '-c', command)
+    session.after_bash(command)
+    head = run(nested, 'git', 'rev-parse', 'HEAD')
+    assert head in {sha for _, sha in journal.owners}
+    assert head in session.direct_commits
+    journal.state['commit_owners'] = {
+        sha: {'task_revision': '1'} for _, sha in journal.owners
+    }
+    assert scope.foreign_commits([(head, 'nested fix')], journal.state) == []
+
+
+def test_unchanged_repository_commits_stay_foreign_after_a_variable_path_commit(repo):
+    """A commit nobody made in this command is still foreign."""
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+    nested = repo / 'virtuaglass_app'
+    run(repo, 'git', 'clone', '-q', str(repo), str(nested))
+    for key, value in (('user.email', 'agent@example.invalid'), ('user.name', 'Agent'), ('commit.gpgsign', 'false')):
+        run(nested, 'git', 'config', key, value)
+    run(repo, 'git', 'commit', '--allow-empty', '-qm', 'someone else')
+    foreign = run(repo, 'git', 'rev-parse', 'HEAD')
+    journal = OwnershipJournal()
+    session = session_for(repo, journal)
+    session.scheduler = SimpleV1()
+    session.identity = replace(session.identity, workspace=str(repo))
+    command = 'REPO=virtuaglass_app && git -C "$REPO" commit --allow-empty -qm "nested fix"'
+    session.check_publication(command)
+    run(repo, 'sh', '-c', command)
+    session.after_bash(command)
+    assert foreign not in {sha for _, sha in journal.owners}
+
+
 def test_push_all_is_refused(repo):
     with pytest.raises(ModelError) as error:
         scope.push_targets('git push --all origin', str(repo))

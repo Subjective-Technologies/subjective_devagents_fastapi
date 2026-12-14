@@ -1565,9 +1565,13 @@ class ChannelSession:
             return
         if scope.COMMIT_MAKERS.search(command or ''):
             # Remember HEAD so the commits this command creates are attributed to this task.
+            started = time.time()
             for folder in self._commit_folders(command):
                 self._heads_before = {**getattr(self, '_heads_before', {}),
-                                      folder: (query(folder, 'rev-parse', 'HEAD'), time.time())}
+                                      folder: (query(folder, 'rev-parse', 'HEAD'), started)}
+            # `git -C "$REPO" commit` hides the repository from the literal path parser.
+            # Snapshot every repository in the task folder so those commits are still owned.
+            self._repo_heads_before = (self._workspace_heads(query), started)
         if not scope.publishes(command) or not self.identity:
             return
         if self.direct_execution and (not runner or not (self.runtime_profile or {}).get('network_access')):
@@ -1721,9 +1725,15 @@ class ChannelSession:
             self._direct_push_targets = []
         if not scope.COMMIT_MAKERS.search(command or ''):
             return
+        recorded = True
         for folder in self._commit_folders(command):
             if not self._attribute_direct_commits(folder, query):
-                return
+                recorded = False
+                break
+        if not self._attribute_changed_repositories(query):
+            return
+        if not recorded:
+            return
 
     def _declared_deploys(self, repo, branch, sha, query, remote='origin'):
         """Remember where the repository says CI deploys this branch, read at the pushed commit."""
@@ -1756,9 +1766,25 @@ class ChannelSession:
             folders = [folder] if folder else []
         return list(dict.fromkeys(folders))
 
-    def _attribute_direct_commits(self, folder, query):
-        """Record the commits one command created in `folder`. False when recording failed."""
-        before, started = getattr(self, '_heads_before', {}).pop(folder, (None, None))
+    def _workspace_heads(self, query):
+        """HEAD of the workspace and of every nested repository, keyed by resolved path."""
+        root = Path(self.identity.workspace).resolve()
+        heads = {}
+        if not root.is_dir():
+            return heads
+        for current, dirs, _files in os.walk(root):
+            dirs[:] = [name for name in dirs if name not in {
+                'node_modules', '.git', 'dist', '.next', '__pycache__', '.venv', 'venv'}]
+            folder = Path(current)
+            if folder != root and not (folder / '.git').exists():
+                continue
+            head = query(str(folder), 'rev-parse', 'HEAD')
+            if head:
+                heads[str(folder)] = head
+        return heads
+
+    def _record_created_commits(self, folder, before, started, query):
+        """Record commits this command created in `folder`. False when recording failed."""
         head = query(folder, 'rev-parse', 'HEAD')
         if not head or head == before or started is None:
             return True
@@ -1770,12 +1796,34 @@ class ChannelSession:
                    if len(line.split()) == 2 and int(line.split()[1]) >= int(started) - 5]
         repository = query(folder, 'rev-parse', '--show-toplevel') or folder
         for sha in created[:20]:
+            if sha in getattr(self, 'direct_commits', []):
+                continue
             try:
                 self.call('commit', sha=sha, repository=repository)
                 if self.direct_execution:
                     self.direct_commits.append(sha)
             except ModelError as error:
                 log.warning('Commit ownership not recorded sha=%s code=%s', sha[:12], error.code)
+                return False
+        return True
+
+    def _attribute_direct_commits(self, folder, query):
+        """Record the commits one command created in `folder`. False when recording failed."""
+        before, started = getattr(self, '_heads_before', {}).pop(folder, (None, None))
+        return self._record_created_commits(folder, before, started, query)
+
+    def _attribute_changed_repositories(self, query):
+        """Attribute commits in repositories whose path the command did not name literally."""
+        before, started = getattr(self, '_repo_heads_before', ({}, None))
+        self._repo_heads_before = ({}, None)
+        if started is None:
+            return True
+        current = self._workspace_heads(query)
+        for folder, head in current.items():
+            previous = before.get(folder)
+            if not previous or previous == head:
+                continue
+            if not self._record_created_commits(folder, previous, started, query):
                 return False
         return True
 
