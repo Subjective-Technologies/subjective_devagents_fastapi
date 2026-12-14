@@ -412,11 +412,32 @@ class LedgerTurn:
             return "uncommitted" if _has_changes(self._diff(run)) else "unchanged"
         return "pushed" if passes(self._pushed_check()) else "committed"
 
+    def _nested_repos(self) -> str:
+        """Shell that prints the workspace and every nested repository, including clones that are not submodules."""
+        return (
+            "{ echo .; git submodule foreach --quiet --recursive 'echo $displaypath'; "
+            "find . -name .git \\( -type d -o -type f \\) ! -path './.git' ! -path '*/node_modules/*' -print "
+            "| sed 's|/\\.git$||; s|^\\./||'; } | awk 'NF && !seen[$0]++'"
+        )
+
     def _committed_check(self) -> str:
         """Clean working trees everywhere (submodule pointers aside) and a commit made in this task."""
-        return (f"cd {_quote(self.workspace or '.')} && out=$({{ git status --porcelain --ignore-submodules=all; "
+        nested_status = (
+            "for r in $(" + self._nested_repos() + "); do "
+            "[ \"$r\" = . ] && continue; "
+            "git -C \"$r\" status --porcelain --ignore-submodules=all | sed \"s|^|$r: |\"; "
+            "done"
+        )
+        parent_status = (
+            "git status --porcelain --ignore-submodules=all | while IFS= read -r line; do "
+            "p=${line#???}; p=${p%/}; "
+            "case \"$line\" in \\?\\?\\ *) [ -e \"$p/.git\" ] && continue ;; esac; "
+            "printf '%s\\n' \"$line\"; done"
+        )
+        return (f"cd {_quote(self.workspace or '.')} && out=$({{ {parent_status}; "
                 "git submodule foreach --quiet --recursive "
-                "'git status --porcelain --ignore-submodules=all | sed \"s|^|$displaypath: |\"'; } 2>&1); "
+                "'git status --porcelain --ignore-submodules=all | sed \"s|^|$displaypath: |\"'; "
+                f"{nested_status}; }} 2>&1); "
                 "if [ -n \"$out\" ]; then echo 'Uncommitted changes:'; echo \"$out\" | head -n 40; exit 1; fi; "
                 + self._new_commit_loop("echo \"$r: committed $(git -C \"$r\" rev-parse --short \"$sha\")\"") +
                 "if [ \"$n\" = 0 ]; then echo 'No commit from this task was found.'; exit 1; fi")
@@ -441,7 +462,7 @@ class LedgerTurn:
             # Each task worktree has its own HEAD reflog, including nested clones. Ignore branch creation, fetches
             # and fast-forwards, which can introduce another task's commits.
             return (
-                "n=0; for r in . $(git submodule foreach --quiet --recursive 'echo $displaypath'); do "
+                "n=0; for r in $(" + self._nested_repos() + "); do "
                 'for sha in $(git -C "$r" reflog show --format="%H %gs" HEAD '
                 r"| sed -nE 's/^([0-9a-f]+) (commit( \([^)]*\))?|rebase \(pick\)): .*/\1/p'); do "
                 'git -C "$r" merge-base --is-ancestor "$sha" HEAD || continue; '
@@ -528,8 +549,14 @@ class LedgerTurn:
                     'git merge-base --is-ancestor "$sha" HEAD && '
                     'git show --format= --ignore-submodules=all "$sha"; done'
                 )
-                output = run(f"cd {_quote(top)} && {{ {command}; "
-                             f"git submodule foreach --quiet --recursive {_quote(command)}; }}", 60.0)
+                output = run(
+                    f"cd {_quote(top)} && {{ {command}; "
+                    f"for r in $({self._nested_repos()}); do "
+                    '[ "$r" = . ] && continue; '
+                    f"(cd \"$r\" && {{ {command}; }}); "
+                    "done; }",
+                    60.0,
+                )
             else:
                 output = run(f"cd {_quote(top)} && base=$(git rev-list -n1 --before=@{int(self.started)} HEAD 2>/dev/null); "
                              "git diff \"${base:-HEAD}\" --submodule=diff", 60.0)

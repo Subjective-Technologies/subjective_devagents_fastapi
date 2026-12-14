@@ -154,7 +154,24 @@ def ci_status(repository, sha, token, client=None):
         runs = response.json().get('workflow_runs') or []
         failed = [run for run in runs if run.get('conclusion') in CI_FAILED]
         if not failed:
-            return ('running', None) if any(run.get('status') != 'completed' for run in runs) else (None, None)
+            pending = [run for run in runs if run.get('status') != 'completed']
+            if not pending:
+                return None, None
+            started = [run for run in pending if run.get('status') not in {'queued', 'pending', 'waiting'}]
+            if started:
+                return 'running', None
+            run = pending[0]
+            detail = [f"CI never started: workflow {run.get('name') or '?'} is still {run.get('status') or 'queued'} "
+                      f"({run.get('html_url') or ''}). Check runs-on labels and whether a matching runner is online."]
+            jobs_response = client.get(f"{base}/actions/runs/{run['id']}/jobs", params={'per_page': 50}, headers=headers)
+            jobs = (jobs_response.json().get('jobs') or []) if jobs_response.status_code == 200 else []
+            labels = sorted({str(label) for job in jobs for label in (job.get('labels') or [])})
+            if labels:
+                detail.append('requested labels: ' + ', '.join(labels))
+            waiting = [job.get('name') or '?' for job in jobs if job.get('status') in {'queued', 'pending', 'waiting'}]
+            if waiting:
+                detail.append('queued jobs: ' + ', '.join(waiting[:6]))
+            return 'queued', '\n'.join(detail)
         run = failed[0]
         detail = [f"CI failed: workflow {run.get('name') or '?'} ({run.get('html_url') or ''})"]
         response = client.get(f"{base}/actions/runs/{run['id']}/jobs", params={'per_page': 50}, headers=headers)
@@ -186,7 +203,7 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
     wait = DEPLOY_WAIT if wait is None else wait
     interval = DEPLOY_INTERVAL if interval is None else interval
     read = read or live_commit
-    seen, failures = {}, {}
+    seen, failures, queued = {}, {}, {}
     deadline = clock() + wait
 
     def _same(live, sha):
@@ -200,6 +217,10 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
                     state, detail = ci(sha)
                     if state == 'failed':
                         failures[key] = detail
+                    elif state == 'queued':
+                        queued[key] = detail
+                    else:
+                        queued.pop(key, None)
         if all(_same(seen.get(key), item[3]) or key in failures for key, item in enumerate(pending)) \
                 or clock() >= deadline:
             break
@@ -214,6 +235,9 @@ def verify(pending, wait=None, interval=None, read=None, sleep=time.sleep, clock
         elif key in failures:
             lines.append(f'{name} {NOT_DEPLOYED} for {sha[:12]} failed, so {url} still serves '
                          f'{(live or "an older build")[:12]}. Fix the failure and push again.\n{failures[key]}')
+        elif key in queued:
+            lines.append(f'{name} {NOT_DEPLOYED} for {sha[:12]} failed, so {url} still serves '
+                         f'{(live or "an older build")[:12]}. Fix the failure and push again.\n{queued[key]}')
         elif live:
             lines.append(f'{name} not live yet: {url} serves {live[:12]}, the push was {sha[:12]}')
         else:

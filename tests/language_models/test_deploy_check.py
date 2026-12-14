@@ -148,6 +148,39 @@ def test_ci_status_running_or_passing():
     assert deploy_check.ci_status('Acme/dash', SHA, None) == (None, None)
 
 
+def test_ci_status_reports_a_run_that_never_left_the_queue():
+    github = _GitHub([{'id': 7, 'name': 'Pipeline', 'status': 'queued', 'conclusion': None,
+                       'html_url': 'https://github.com/Acme/app/actions/runs/7'}])
+    state, detail = deploy_check.ci_status('Acme/app', SHA, 't', client=github)
+    assert state == 'queued'
+    assert 'CI never started' in detail and 'runs-on' in detail
+
+
+def test_a_ci_run_still_queued_when_the_wait_ends_is_not_deployed():
+    now = [0.0]
+    lines = deploy_check.verify(
+        [('app', URL, 'commit', SHA)], wait=30, interval=15,
+        read=lambda *_: OLD, sleep=lambda s: now.__setitem__(0, now[0] + s),
+        clock=lambda: now[0],
+        ci=lambda sha: ('queued', 'CI never started: workflow Pipeline is still queued'),
+    )
+    assert now[0] == 30
+    assert lines[0].startswith(f'app NOT DEPLOYED: the CI run for {SHA[:12]} failed')
+    assert 'CI never started' in lines[0]
+
+
+def test_a_ci_run_that_starts_is_not_treated_as_stuck_in_the_queue():
+    now = [0.0]
+    states = iter([('queued', 'waiting'), ('running', None), ('running', None)])
+    lines = deploy_check.verify(
+        [('app', URL, 'commit', SHA)], wait=30, interval=15,
+        read=lambda *_: OLD, sleep=lambda s: now.__setitem__(0, now[0] + s),
+        clock=lambda: now[0],
+        ci=lambda sha: next(states),
+    )
+    assert lines == [f'app not live yet: {URL} serves {OLD[:12]}, the push was {SHA[:12]}']
+
+
 def test_a_failed_ci_run_ends_the_wait_and_tells_the_agent_why():
     now = [0.0]
     lines = deploy_check.verify([('dashboard', URL, 'commit', SHA)], wait=300, interval=15,
