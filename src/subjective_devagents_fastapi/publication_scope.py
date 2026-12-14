@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .language_models.contracts import ModelError
 
-_GIT_OPTIONS = r"""(?:\s+-[Cc]\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))*"""
+_GIT_OPTIONS = r"""(?:\s+(?:-[Cc]\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+)|--(?:git-dir|work-tree)(?:=|\s+)(?:'[^']*'|"[^"]*"|[^\s;&|]+)))*"""
 PUSH = re.compile(rf'\bgit\b({_GIT_OPTIONS})\s+push\b([^;&|\n]*)')
 COMMIT_MAKERS = re.compile(rf'\bgit\b{_GIT_OPTIONS}\s+(?:commit|cherry-pick|merge|rebase|am|revert|pull)\b')
 _VALUED = {'--repo', '--receive-pack', '--exec', '-o', '--push-option', '--signed'}

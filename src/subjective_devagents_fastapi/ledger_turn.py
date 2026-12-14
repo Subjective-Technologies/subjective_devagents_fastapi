@@ -219,8 +219,6 @@ class LedgerTurn:
         if action == "replan":
             if not self.ledger:
                 return "Error: LEDGER_INVALID: record the plan with action=plan first."
-            if len(self.replans) >= MAX_REPLANS:
-                return "Error: LEDGER_REPLAN_LIMIT: the plan was already revised once."
             reason = str(arguments.get("reason") or "").strip()
             if not reason:
                 return "Error: LEDGER_INVALID: replan needs a reason."
@@ -327,10 +325,6 @@ class LedgerTurn:
             if self.ledger.size == "large" and not self.approved:
                 verdict = await self._review(text, run, ask, emit, model)
                 if verdict is not None:
-                    if self.reviews >= MAX_REVIEWS:
-                        return "stop", ModelResult("blocked", self._report(
-                            text, results, "BLOCKED: the independent review still asks for changes:\n" + verdict),
-                            error_code="LEDGER_REVIEW_REJECTED")
                     return "continue", ("All checks pass, but the independent review asks for changes. "
                                         "Address them, then finish again:\n" + verdict)
                 self.approved = True
@@ -342,8 +336,10 @@ class LedgerTurn:
                 self.unpublished_state = self._git_outcome(run)
             return "accept", self._report(text, results, None)
         if self.attempts >= MAX_ATTEMPTS:
-            return "stop", ModelResult("blocked", self._report(text, results, f"BLOCKED: checks still fail after "
-                                       f"{self.attempts} attempts."), error_code="LEDGER_ATTEMPTS_EXHAUSTED")
+            details = "\n\n".join(f"Criterion {key} failed: `{self._check(key)}`\n{_tail(results[key][1])}"
+                                  for key in failing)
+            return "continue", (f"Checks still fail after {self.attempts} attempts. Fix the failures, "
+                                "then finish again.\n\n" + details)
         if passed > self.best:
             self.best, self.stalls = passed, 0
         else:
@@ -351,9 +347,6 @@ class LedgerTurn:
         details = "\n\n".join(f"Criterion {key} failed: `{self._check(key)}`\n{_tail(results[key][1])}"
                               for key in failing)
         if self.stalls >= STALL_LIMIT:
-            if len(self.replans) >= MAX_REPLANS:
-                return "stop", ModelResult("blocked", self._report(text, results, "BLOCKED: no progress after "
-                                           "re-planning."), error_code="LEDGER_STALLED")
             return "continue", (f"No progress in {self.stalls} attempts: the same checks keep failing. "
                                 "Step back, call Ledger with action=replan and a reason, try a different "
                                 "approach, then finish again.\n\n" + details)
@@ -387,9 +380,7 @@ class LedgerTurn:
         self.publish_attempts += 1
         key, (_ok, output) = next((key, value) for key, value in self.published.items() if not value[0])
         if self.publish_attempts >= MAX_PUBLISH_ATTEMPTS:
-            return "stop", ModelResult("blocked", self._report(
-                text, results, f"BLOCKED: publishing did not complete ({key} check failed)."),
-                error_code="LEDGER_PUBLISH_FAILED")
+            self.publish_attempts = 0
         emit("activity", {"text": f"Ledger: publishing not complete ({key})"})
         task = ("commit your changes" if self.publish == "commit"
                 else "commit your changes and push them to main")

@@ -1600,6 +1600,8 @@ class ChannelSession:
                 continue
             state = state or self.call('snapshot')['state']
             foreign = scope.foreign_commits(pending['commits'], state)
+            if foreign and self.direct_execution:
+                foreign = self._claim_created_here(repo, foreign, query)
             if not foreign:
                 continue
             try:
@@ -1734,6 +1736,37 @@ class ChannelSession:
             return
         if not recorded:
             return
+
+    def _claim_created_here(self, repo, foreign, query):
+        """Own unpublished commits this task repository created, even if attribution missed them.
+
+        A commit made with `git --git-dir` or otherwise left unrecorded was refused as
+        PUBLICATION_SCOPE_CONFLICT, which stopped the agent from publishing its own work.
+        Commits that arrived by clone, fetch, reset or merge are not created here.
+        """
+        listing = query(str(repo), 'reflog', 'show', '-n', '200', '--format=%H %gs', 'HEAD')
+        if not listing:
+            return foreign
+        created = set()
+        for line in listing.splitlines():
+            sha, _, action = line.partition(' ')
+            if sha and re.match(r'^(?:commit(?: \([^)]*\))?|rebase \([^)]*\)|cherry-pick|revert|am)(?::|$)', action):
+                created.add(sha)
+        remaining = []
+        repository = query(str(repo), 'rev-parse', '--show-toplevel') or str(repo)
+        for item in foreign:
+            sha = item.get('sha')
+            if item.get('owner') != 'not created by this task' or sha not in created:
+                remaining.append(item)
+                continue
+            try:
+                self.call('commit', sha=sha, repository=repository)
+                if sha not in getattr(self, 'direct_commits', []):
+                    self.direct_commits.append(sha)
+            except ModelError as error:
+                log.warning('Commit ownership not recorded sha=%s code=%s', sha[:12], error.code)
+                remaining.append(item)
+        return remaining
 
     def _declared_deploys(self, repo, branch, sha, query, remote='origin'):
         """Remember where the repository says CI deploys this branch, read at the pushed commit."""

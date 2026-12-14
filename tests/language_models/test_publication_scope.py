@@ -216,6 +216,73 @@ def test_commit_through_a_variable_repository_path_is_owned(repo):
     assert scope.foreign_commits([(head, 'nested fix')], journal.state) == []
 
 
+def test_commit_made_with_git_dir_can_be_published(repo):
+    """`git --git-dir` creates a commit the path parser does not attribute.
+
+    The push must still accept a commit this repository created.
+    """
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+
+    class OwnerJournal(OwnershipJournal):
+        def __call__(self, body):
+            if body['op'] == 'commit':
+                self.calls.append(body)
+                self.owners.setdefault((body['repository'], body['sha']), self.state['task_revision'])
+                self.state.setdefault('commit_owners', {})[body['sha']] = {'task_revision': self.state['task_revision']}
+                return {'state': self.state}
+            if body['op'] == 'publication_scope':
+                self.calls.append(body)
+                return {'state': self.state}
+            return super().__call__(body)
+
+    nested = repo / 'virtuaglass_app'
+    run(repo, 'git', 'clone', '-q', str(repo), str(nested))
+    for key, value in (('user.email', 'agent@example.invalid'), ('user.name', 'Agent'), ('commit.gpgsign', 'false')):
+        run(nested, 'git', 'config', key, value)
+    (nested / 'a.txt').write_text('nested\n')
+    run(nested, 'git', 'add', 'a.txt')
+    journal = OwnerJournal()
+    session = session_for(repo, journal)
+    session.scheduler = SimpleV1()
+    session.identity = replace(session.identity, workspace=str(repo))
+    session.runtime_profile = {'network_access': True}
+    command = 'git --git-dir=virtuaglass_app/.git --work-tree=virtuaglass_app commit -qm "nested fix"'
+    session.check_publication(command)
+    run(repo, 'sh', '-c', command)
+    session.after_bash(command)
+    head = run(nested, 'git', 'rev-parse', 'HEAD')
+    journal.state.setdefault('commit_owners', {})
+    session.check_publication('git -C virtuaglass_app push origin HEAD:refs/heads/main', runner=scope.git)
+    assert head in journal.state['commit_owners'] or head in session.direct_commits
+
+
+def test_commit_created_before_this_turn_can_be_published_from_the_task_repository(repo):
+    """A later turn must publish a commit this repository created, even if ownership was not recorded."""
+    from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1
+
+    class OwnerJournal(OwnershipJournal):
+        def __call__(self, body):
+            if body['op'] == 'commit':
+                self.calls.append(body)
+                self.state.setdefault('commit_owners', {})[body['sha']] = {'task_revision': self.state['task_revision']}
+                return {'state': self.state}
+            if body['op'] == 'publication_scope':
+                self.calls.append(body)
+                return {'state': self.state}
+            return super().__call__(body)
+
+    (repo / 'a.txt').write_text('later\n')
+    run(repo, 'git', 'commit', '-qam', 'task commit')
+    head = run(repo, 'git', 'rev-parse', 'HEAD')
+    journal = OwnerJournal()
+    session = session_for(repo, journal)
+    session.scheduler = SimpleV1()
+    session.identity = replace(session.identity, workspace=str(repo))
+    session.runtime_profile = {'network_access': True}
+    session.check_publication('git push origin HEAD:refs/heads/main', runner=scope.git)
+    assert head in journal.state.get('commit_owners', {})
+
+
 def test_unchanged_repository_commits_stay_foreign_after_a_variable_path_commit(repo):
     """A commit nobody made in this command is still foreign."""
     from subjective_devagents_fastapi.schedulers.simple_v1 import SimpleV1

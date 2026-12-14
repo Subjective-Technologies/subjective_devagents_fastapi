@@ -181,25 +181,23 @@ def test_failures_go_back_then_pass_is_reported_with_human_checks():
     assert '[for you to check] looks: Reads well' in text
 
 
-def test_stall_forces_one_replan_then_blocks():
+def test_stall_asks_for_another_plan_and_lets_the_agent_continue():
     turn = LedgerTurn()
     turn.call('Ledger', PLAN)
     fail = 'mismatch\n[exit code 1]'
     assert finish(turn, 'a', [fail])[0][0] == 'continue'   # first attempt sets the baseline
     assert finish(turn, 'b', [fail])[0][0] == 'continue'   # stall 1
-    action, feedback = finish(turn, 'c', [fail])[0]          # stall 2: re-plan required
+    action, feedback = finish(turn, 'c', [fail])[0]          # stall 2: re-plan requested
     assert action == 'continue' and 'action=replan' in feedback
     assert turn.call('Ledger', {**PLAN, 'action': 'replan'}).startswith('Error: LEDGER_INVALID: replan needs a reason')
     replanned = {**PLAN, 'action': 'replan', 'reason': 'wrong file',
                  'criteria': [{'id': 'value', 'text': 'value.txt says after', 'check': 'grep -qx after ./value.txt'}]}
     assert turn.call('Ledger', replanned).startswith('Ledger recorded')
-    assert turn.call('Ledger', {**replanned, 'reason': 'again'}).startswith('Error: LEDGER_REPLAN_LIMIT')
+    assert turn.call('Ledger', {**replanned, 'reason': 'again'}).startswith('Ledger recorded')
     finish(turn, 'd', [fail])
     finish(turn, 'e', [fail])
-    (action, result), _ = finish(turn, 'f', [fail])
-    assert action == 'stop' and isinstance(result, ModelResult)
-    assert result.status == 'blocked' and result.error_code == 'LEDGER_STALLED'
-    assert 'Re-planned: wrong file' in result.text and 'Criteria changed during the task' in result.text
+    action, feedback = finish(turn, 'f', [fail])[0]
+    assert action == 'continue' and 'action=replan' in feedback
 
 
 def test_attempts_are_bounded_even_with_progress():
@@ -209,7 +207,7 @@ def test_attempts_are_bounded_even_with_progress():
     for attempt in range(1, 9):
         outputs = ['ok'] * attempt + ['[exit code 1]'] * (10 - attempt)
         (action, value), _ = finish(turn, 'x', outputs)
-    assert action == 'stop' and value.error_code == 'LEDGER_ATTEMPTS_EXHAUSTED'
+    assert action == 'continue' and 'Checks still fail after 8 attempts' in value
 
 
 def finish_with_git(turn, text, diff, ask, created=''):

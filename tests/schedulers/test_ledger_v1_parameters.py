@@ -147,7 +147,7 @@ def test_push_setting_is_verified_by_the_runtime(workspace):
     assert '[pass] committed: site: committed' in text and '[pass] pushed: site:' in text and 'is on origin/main' in text
 
 
-def test_commit_setting_without_a_commit_is_blocked_after_three_reminders(workspace):
+def test_commit_setting_without_a_commit_keeps_asking_the_agent_to_publish(workspace):
     time.sleep(1)
     turn = LedgerTurn(workspace=str(workspace), publish='commit')
     turn.call('Ledger', {'action': 'plan', 'goal': 'g', 'steps': ['s'], 'size': 'small',
@@ -155,8 +155,8 @@ def test_commit_setting_without_a_commit_is_blocked_after_three_reminders(worksp
     turn.before_tool('Write', {'file_path': str(workspace / 'site/x'), 'content': 'x'})
     (workspace / 'site' / 'x').write_text('x')
     assert [finish(turn)[0] for _ in range(2)] == ['continue', 'continue']
-    action, result = finish(turn)
-    assert action == 'stop' and result.error_code == 'LEDGER_PUBLISH_FAILED'
+    action, feedback = finish(turn)
+    assert action == 'continue' and 'commit your changes' in feedback
 
 
 def test_publish_off_leaves_changes_and_says_so(workspace):
