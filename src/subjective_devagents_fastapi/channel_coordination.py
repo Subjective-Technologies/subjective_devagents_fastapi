@@ -886,9 +886,9 @@ class ChannelSession:
 
     def _enqueue_activity(self, payload):
         """Append a distinct activity; replace only updates to the same tool/model identity."""
-        lock = getattr(self, '_sender_lock', None) or threading.Lock()
-        self._sender_lock = lock
-        with lock:
+        if getattr(self, '_sender_lock', None) is None:
+            self._sender_lock = threading.Lock()
+        with self._sender_lock:
             queue = getattr(self, '_sender_queue', None)
             if queue is None:
                 self._sender_queue = queue = []
@@ -919,19 +919,18 @@ class ChannelSession:
         sender.join(timeout)
         self._sender = None
         self._flush_activity_queue()
-        lock = getattr(self, '_sender_lock', None)
-        if lock is None:
+        if getattr(self, '_sender_lock', None) is None:
             self._sender_queue = []
         else:
-            with lock:
+            with self._sender_lock:
                 self._sender_queue = []
 
     def _flush_activity_queue(self):
         """Send every remaining queued activity on the calling thread (no rate gap)."""
-        lock = getattr(self, '_sender_lock', None) or threading.Lock()
-        self._sender_lock = lock
+        if getattr(self, '_sender_lock', None) is None:
+            self._sender_lock = threading.Lock()
         while self.can_execute():
-            with lock:
+            with self._sender_lock:
                 queue = getattr(self, '_sender_queue', None) or []
                 if not queue:
                     return
@@ -957,9 +956,9 @@ class ChannelSession:
                     time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                 if self._sender_stop:
                     break
-                lock = getattr(self, '_sender_lock', None) or threading.Lock()
-                self._sender_lock = lock
-                with lock:
+                if getattr(self, '_sender_lock', None) is None:
+                    self._sender_lock = threading.Lock()
+                with self._sender_lock:
                     queue = getattr(self, '_sender_queue', None) or []
                     payload = queue.pop(0) if queue else None
                 if payload is None:
