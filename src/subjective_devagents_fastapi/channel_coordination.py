@@ -866,7 +866,7 @@ class ChannelSession:
         by guard() on the agent's thread; only progress and usage receipts move here."""
         if getattr(self, '_sender', None) is not None:
             return
-        self._sender_lock = threading.Lock()
+        self._sender_lock = threading.Lock()  # TAGGY-3602: agent enqueue vs sender dequeue
         self._sender_queue = []
         self._sender_error = None
         self._sender_stop = False
