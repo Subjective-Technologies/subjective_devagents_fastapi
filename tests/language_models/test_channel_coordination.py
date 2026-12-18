@@ -531,7 +531,10 @@ def test_revocation_is_polled_less_often_while_the_model_thinks(bound, monkeypat
 
 def test_background_pings_never_make_the_agent_wait(bound, monkeypatch):
     # 2026-12-12: each ping was a ~2 s round trip on the agent's thread, half of every turn.
+    # TAGGY-3602: distinct tool/model call_ids must all reach the journal (queued + flushed),
+    # while the agent still never waits on those round trips.
     import threading
+    monkeypatch.setattr('subjective_devagents_fastapi.channel_coordination.ACTIVITY_MIN_GAP', 0.0)
     session, journal, _ = bound
     original = session.call
     release, sent = threading.Event(), []
@@ -548,12 +551,47 @@ def test_background_pings_never_make_the_agent_wait(bound, monkeypatch):
         session.activity('Bash', phase='tool', detail=f'step {index}', call_id=f'c{index}')
     assert time.monotonic() - began < 0.5
     release.set()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and (not sent or sent[-1].get('tool_call_id') != 'c19'):
-        time.sleep(0.01)
+    # stop flushes the queue; agent never waited for the 20 round trips.
     session.stop_activity_sender()
-    # Waiting pings coalesce: the journal gets the latest state, not a queue of 20 round trips.
-    assert sent[-1]['tool_call_id'] == 'c19' and len(sent) < 20
+    tool_ids = [call.get('tool_call_id') for call in sent if call.get('tool_call_id')]
+    assert tool_ids[-1] == 'c19'
+    assert tool_ids == [f'c{index}' for index in range(20)]
+
+
+def test_background_pings_preserve_distinct_activities_and_coalesce_same_call(bound, monkeypatch):
+    """TAGGY-3602: distinct tools/models are kept; updates to the same call_id coalesce."""
+    import threading
+    monkeypatch.setattr('subjective_devagents_fastapi.channel_coordination.ACTIVITY_MIN_GAP', 0.0)
+    session, journal, _ = bound
+    original = session.call
+    release, sent = threading.Event(), []
+    def slow(op, **data):
+        if op == 'touch':
+            release.wait(5)
+            sent.append(data)
+            return {}
+        return original(op, **data)
+    monkeypatch.setattr(session, 'call', slow)
+    session.start_activity_sender()
+    session.activity('Bash', phase='tool', detail='first', call_id='same')
+    session.activity('Bash', phase='tool', detail='updated', call_id='same')
+    session.activity('Read', phase='tool', detail='other', call_id='other')
+    session.activity(usage={
+        'id': 'm1', 'model': 'grok', 'status': 'completed',
+        'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2,
+    })
+    session.activity(usage={
+        'id': 'm1', 'model': 'grok', 'status': 'completed',
+        'input_tokens': 3, 'output_tokens': 4, 'total_tokens': 7,
+    })
+    release.set()
+    session.stop_activity_sender()
+    tool_ids = [call.get('tool_call_id') for call in sent if call.get('tool_call_id')]
+    assert tool_ids == ['same', 'other']
+    same = next(call for call in sent if call.get('tool_call_id') == 'same')
+    assert str(same.get('tool_detail') or '').startswith('updated')
+    usages = [call.get('model_usage') for call in sent if call.get('model_usage')]
+    assert len(usages) == 1 and usages[0]['total_tokens'] == 7
 
 
 def test_a_revocation_seen_in_the_background_stops_the_turn(bound, monkeypatch):

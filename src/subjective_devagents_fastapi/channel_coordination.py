@@ -830,8 +830,9 @@ class ChannelSession:
                 payload['tool_call_id'] = call_id[:128]
             self._last_touch = now
             if sender is not None:
-                # Latest wins: a ping still waiting is replaced, so a slow journal never queues up.
-                self._sender_next = payload
+                # Queue distinct tool/model activities (TAGGY-3602). Rate-limit in _send_loop
+                # still keeps the journal from flooding; overwriting dropped most LLM steps.
+                self._enqueue_activity(payload)
                 self._sender_wake.set()
                 return
             self._send_touch(payload)
@@ -865,16 +866,47 @@ class ChannelSession:
         by guard() on the agent's thread; only progress and usage receipts move here."""
         if getattr(self, '_sender', None) is not None:
             return
-        self._sender_next = None
+        self._sender_queue = []
         self._sender_error = None
         self._sender_stop = False
         self._sender_wake = threading.Event()
         self._sender = threading.Thread(target=self._send_loop, name='coordination-activity', daemon=True)
         self._sender.start()
 
+    def _activity_key(self, payload):
+        """Identity used to coalesce updates to the same tool call or model receipt."""
+        call_id = payload.get('tool_call_id')
+        if isinstance(call_id, str) and call_id:
+            return ('tool', call_id)
+        usage = payload.get('model_usage')
+        if isinstance(usage, dict) and isinstance(usage.get('id'), str):
+            return ('model', usage['id'])
+        return None
+
+    def _enqueue_activity(self, payload):
+        """Append a distinct activity; replace only updates to the same tool/model identity."""
+        queue = getattr(self, '_sender_queue', None)
+        if queue is None:
+            self._sender_queue = queue = []
+        key = self._activity_key(payload)
+        if key is not None:
+            for index in range(len(queue) - 1, -1, -1):
+                if self._activity_key(queue[index]) == key:
+                    queue[index] = {**queue[index], **payload}
+                    return
+        elif queue and self._activity_key(queue[-1]) is None:
+            # Pure progress/heartbeat pings still coalesce (latest wins) so the journal
+            # is not flooded by phase-only updates between distinct tool/model steps.
+            queue[-1] = payload
+            return
+        queue.append(payload)
+
     def stop_activity_sender(self, timeout=5.0):
         """Stop the sender before finish(): no ping may follow the outcome. Usage receipts that
-        were not sent travel with the finish receipt (completion_payload)."""
+        were not sent travel with the finish receipt (completion_payload).
+
+        After the background thread exits, flush any remaining queued tool/model steps so
+        Working Details still shows the full LLM sequence for the turn."""
         sender = getattr(self, '_sender', None)
         if sender is None:
             return
@@ -882,20 +914,38 @@ class ChannelSession:
         self._sender_wake.set()
         sender.join(timeout)
         self._sender = None
-        self._sender_next = None
+        self._flush_activity_queue()
+        self._sender_queue = []
+
+    def _flush_activity_queue(self):
+        """Send every remaining queued activity on the calling thread (no rate gap)."""
+        queue = getattr(self, '_sender_queue', None) or []
+        while queue and self.can_execute():
+            payload = queue.pop(0)
+            try:
+                self._send_touch(payload)
+            except ModelError as error:
+                self._sender_error = error
+                break
+            except Exception:  # noqa: BLE001 - a progress ping never kills the runtime
+                log.exception('Coordination activity flush failed channel=%s', self.binding['channel_id'])
+                break
 
     def _send_loop(self):
         while not self._sender_stop:
             self._sender_wake.wait(min(1.0, self._poll_interval()))
             self._sender_wake.clear()
             while not self._sender_stop and self.can_execute():
-                # Pings closer together than ACTIVITY_MIN_GAP are merged (latest wins): each is a
-                # journal write, and a burst of tool calls made one apiece (2026-12-13).
+                # Space journal writes by ACTIVITY_MIN_GAP, but drain every distinct
+                # tool/model activity so Working Details shows the full LLM sequence.
                 deadline = getattr(self, '_sent_at', 0.0) + ACTIVITY_MIN_GAP
                 while not self._sender_stop and time.monotonic() < deadline:
                     time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
-                payload, self._sender_next = self._sender_next, None
-                if payload is None or self._sender_stop:
+                if self._sender_stop:
+                    break
+                queue = getattr(self, '_sender_queue', None) or []
+                payload = queue.pop(0) if queue else None
+                if payload is None:
                     break
                 self._sent_at = time.monotonic()
                 try:
