@@ -866,6 +866,7 @@ class ChannelSession:
         by guard() on the agent's thread; only progress and usage receipts move here."""
         if getattr(self, '_sender', None) is not None:
             return
+        self._sender_lock = threading.Lock()
         self._sender_queue = []
         self._sender_error = None
         self._sender_stop = False
@@ -885,21 +886,24 @@ class ChannelSession:
 
     def _enqueue_activity(self, payload):
         """Append a distinct activity; replace only updates to the same tool/model identity."""
-        queue = getattr(self, '_sender_queue', None)
-        if queue is None:
-            self._sender_queue = queue = []
-        key = self._activity_key(payload)
-        if key is not None:
-            for index in range(len(queue) - 1, -1, -1):
-                if self._activity_key(queue[index]) == key:
-                    queue[index] = {**queue[index], **payload}
-                    return
-        elif queue and self._activity_key(queue[-1]) is None:
-            # Pure progress/heartbeat pings still coalesce (latest wins) so the journal
-            # is not flooded by phase-only updates between distinct tool/model steps.
-            queue[-1] = payload
-            return
-        queue.append(payload)
+        lock = getattr(self, '_sender_lock', None) or threading.Lock()
+        self._sender_lock = lock
+        with lock:
+            queue = getattr(self, '_sender_queue', None)
+            if queue is None:
+                self._sender_queue = queue = []
+            key = self._activity_key(payload)
+            if key is not None:
+                for index in range(len(queue) - 1, -1, -1):
+                    if self._activity_key(queue[index]) == key:
+                        queue[index] = {**queue[index], **payload}
+                        return
+            elif queue and self._activity_key(queue[-1]) is None:
+                # Pure progress/heartbeat pings still coalesce (latest wins) so the journal
+                # is not flooded by phase-only updates between distinct tool/model steps.
+                queue[-1] = payload
+                return
+            queue.append(payload)
 
     def stop_activity_sender(self, timeout=5.0):
         """Stop the sender before finish(): no ping may follow the outcome. Usage receipts that
@@ -915,21 +919,31 @@ class ChannelSession:
         sender.join(timeout)
         self._sender = None
         self._flush_activity_queue()
-        self._sender_queue = []
+        lock = getattr(self, '_sender_lock', None)
+        if lock is None:
+            self._sender_queue = []
+        else:
+            with lock:
+                self._sender_queue = []
 
     def _flush_activity_queue(self):
         """Send every remaining queued activity on the calling thread (no rate gap)."""
-        queue = getattr(self, '_sender_queue', None) or []
-        while queue and self.can_execute():
-            payload = queue.pop(0)
+        lock = getattr(self, '_sender_lock', None) or threading.Lock()
+        self._sender_lock = lock
+        while self.can_execute():
+            with lock:
+                queue = getattr(self, '_sender_queue', None) or []
+                if not queue:
+                    return
+                payload = queue.pop(0)
             try:
                 self._send_touch(payload)
             except ModelError as error:
                 self._sender_error = error
-                break
+                return
             except Exception:  # noqa: BLE001 - a progress ping never kills the runtime
                 log.exception('Coordination activity flush failed channel=%s', self.binding['channel_id'])
-                break
+                return
 
     def _send_loop(self):
         while not self._sender_stop:
@@ -943,8 +957,11 @@ class ChannelSession:
                     time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                 if self._sender_stop:
                     break
-                queue = getattr(self, '_sender_queue', None) or []
-                payload = queue.pop(0) if queue else None
+                lock = getattr(self, '_sender_lock', None) or threading.Lock()
+                self._sender_lock = lock
+                with lock:
+                    queue = getattr(self, '_sender_queue', None) or []
+                    payload = queue.pop(0) if queue else None
                 if payload is None:
                     break
                 self._sent_at = time.monotonic()
