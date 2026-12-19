@@ -58,6 +58,13 @@ def editor_instructions(document):
         'For uml.operations.v1, patch is an array of objects. Put kind and its fields at the same level. '
         'For a rename, use {"kind":"updateElement","id":"actual-xmi-id","changes":{"name":"NewName"}}, '
         'replacing actual-xmi-id with the exact xmi:id from the snapshot. Omit any operation wrapper. '
+        'To add a shape, use {"kind":"addElement","type":"UseCase","name":"Price services","x":600,"y":300} '
+        '(type is a UML type such as Actor, UseCase, Class, Interface, Component, Package, Note; x and y are '
+        'optional). New shapes are drawn on the bound diagram. To connect two elements, use '
+        '{"kind":"addRelationship","type":"Association","source":"Company Owner","target":"Price services"} '
+        '(source and target are element names or xmi:ids; types include Association, Include, Extend, '
+        'Generalization, Dependency, Realization). Other kinds: updateElement, removeElement, '
+        'updateRelationship, removeRelationship, addDiagram, updateDiagram, removeDiagram. '
         if context['format'] == 'uml.operations.v1' else ''
     )
     return (
