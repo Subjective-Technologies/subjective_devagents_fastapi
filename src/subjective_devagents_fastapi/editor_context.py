@@ -64,7 +64,9 @@ def editor_instructions(document):
         'never nest it inside properties. New shapes are drawn on the bound diagram. To connect two elements, use '
         '{"kind":"addRelationship","type":"Association","source":"Company Owner","target":"Price services"} '
         '(source and target are element names or xmi:ids; types include Association, Include, Extend, '
-        'Generalization, Dependency, Realization). Other kinds: updateElement, removeElement, '
+        'Generalization, Dependency, Realization). Use only xmi:ids that appear in the snapshot and never '
+        'invent one. To connect to an element added in the same patch, refer to it by its name, and list '
+        'its addElement before the addRelationship. Other kinds: updateElement, removeElement, '
         'updateRelationship, removeRelationship, addDiagram, updateDiagram, removeDiagram. '
         if context['format'] == 'uml.operations.v1' else ''
     )
