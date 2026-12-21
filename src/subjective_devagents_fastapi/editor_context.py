@@ -71,6 +71,8 @@ def editor_instructions(document):
         '"parentId":"<class xmi:id>","properties":{"attrType":"Integer"}} or type "Operation" with '
         'properties.returnType, and remove one with {"kind":"removeElement","id":"<feature xmi:id>"}. '
         'Change only the class (and its plan) the user names; leave every other class and plan in the model. '
+        'Removing a class also removes every association that uses it, so do not also removeElement or '
+        'removeRelationship that association. '
         'Other kinds: updateElement, removeElement, '
         'updateRelationship, removeRelationship, addDiagram, updateDiagram, removeDiagram. '
         if context['format'] == 'uml.operations.v1' else ''
