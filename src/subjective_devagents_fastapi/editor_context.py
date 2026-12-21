@@ -66,7 +66,12 @@ def editor_instructions(document):
         '(source and target are element names or xmi:ids; types include Association, Include, Extend, '
         'Generalization, Dependency, Realization). Use only xmi:ids that appear in the snapshot and never '
         'invent one. To connect to an element added in the same patch, refer to it by its name, and list '
-        'its addElement before the addRelationship. Other kinds: updateElement, removeElement, '
+        'its addElement before the addRelationship. A class attribute or operation is its own element, '
+        'never a nested list on the class: add {"kind":"addElement","type":"Attribute","name":"limit",'
+        '"parentId":"<class xmi:id>","properties":{"attrType":"Integer"}} or type "Operation" with '
+        'properties.returnType, and remove one with {"kind":"removeElement","id":"<feature xmi:id>"}. '
+        'Change only the class (and its plan) the user names; leave every other class and plan in the model. '
+        'Other kinds: updateElement, removeElement, '
         'updateRelationship, removeRelationship, addDiagram, updateDiagram, removeDiagram. '
         if context['format'] == 'uml.operations.v1' else ''
     )
