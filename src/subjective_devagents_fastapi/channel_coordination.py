@@ -2076,7 +2076,10 @@ class ChannelSession:
             data['usage_receipts'] = list(self._usage_pending.values())[-600:]
         if result is not None:
             data['result'] = result
-        return {'binding': self.binding, 'actor': self.actor, 'delegation': self.delegation, 'data': data}
+        # The receipt is stored (coordination_completions) and replayed until the journal
+        # answers it: no credential-shaped text in either (TAGGY-3639).
+        from .secret_redaction import redact
+        return {'binding': self.binding, 'actor': self.actor, 'delegation': self.delegation, 'data': redact(data)}
 
     def _task_folder(self):
         from . import task_workspace

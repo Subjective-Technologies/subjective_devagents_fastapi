@@ -37,6 +37,15 @@ class TurnStore:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS collaboration_dispatches (dispatch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS coordination_completions (dispatch_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                -- Replay schedule of a receipt the journal has not answered yet (TAGGY-3639).
+                CREATE TABLE IF NOT EXISTS coordination_completion_retries (
+                    dispatch_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, next_attempt_at REAL NOT NULL,
+                    last_code TEXT
+                );
+                -- Receipts the journal refused for good: kept for an operator, never replayed.
+                CREATE TABLE IF NOT EXISTS coordination_completions_dead (
+                    dispatch_id TEXT NOT NULL, payload TEXT NOT NULL, code TEXT NOT NULL, moved_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS coordination_commit_outbox (
                     task_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(task_key, payload)
                 );

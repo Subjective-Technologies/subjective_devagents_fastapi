@@ -341,21 +341,95 @@ def select_runtime(profile, identity, assignment, *, stage=None, capabilities=No
     return select_profile(requirements, profiles, grants=grants), requirements
 
 
-def replay_completions(store):
-    """Retry committed worker results after transient chat outages or a runtime restart."""
+# The journal's answer settles the receipt: the execution is over or not this runtime's.
+REPLAY_SETTLED = frozenset({'INSTANCE_NOT_RUNNING', 'DISPATCH_NOT_RUNNING', 'DISPATCH_ALREADY_STARTED',
+                            'STALE_ASSIGNMENT', 'DISPATCH_NOT_FOUND', 'not_a_member'})
+# The journal refuses this receipt as written, and the same bytes will be refused again.
+# These used to be retried every second, forever: five receipts in one channel sent ~290,000
+# refused requests a day for over a week (SECRET_VALUE_REJECTED, TAGGY-3639).
+REPLAY_PERMANENT = frozenset({'SECRET_VALUE_REJECTED', 'SECRET_FIELD_REJECTED', 'INVALID_COORDINATION'})
+REPLAY_BACKOFF_FIRST = 5.0      # seconds after the first failed replay
+REPLAY_BACKOFF_MAX = 600.0      # doubling up to ten minutes per receipt
+
+
+def _replay_log():
+    import logging
+    return logging.getLogger(__name__)
+
+
+def _dead_letter(store, row, payload_text, code, now):
     with store.connection() as db:
-        rows = db.execute('SELECT * FROM coordination_completions').fetchall()
+        db.execute('INSERT INTO coordination_completions_dead VALUES(?,?,?,?)',
+                   (row['dispatch_id'], payload_text, code, now))
+        db.execute('DELETE FROM coordination_completions WHERE dispatch_id=? AND payload=?',
+                   (row['dispatch_id'], row['payload']))
+        db.execute('DELETE FROM coordination_completion_retries WHERE dispatch_id=?', (row['dispatch_id'],))
+
+
+def _settle(store, row):
+    with store.connection() as db:
+        db.execute('DELETE FROM coordination_completions WHERE dispatch_id=? AND payload=?',
+                   (row['dispatch_id'], row['payload']))
+        db.execute('DELETE FROM coordination_completion_retries WHERE dispatch_id=?', (row['dispatch_id'],))
+
+
+def _defer(store, row, code, now):
+    attempts = int(row['attempts'] or 0) + 1
+    delay = min(REPLAY_BACKOFF_MAX, REPLAY_BACKOFF_FIRST * 2 ** (attempts - 1))
+    with store.connection() as db:
+        db.execute('INSERT INTO coordination_completion_retries VALUES(?,?,?,?) ON CONFLICT(dispatch_id) DO UPDATE '
+                   'SET attempts=excluded.attempts,next_attempt_at=excluded.next_attempt_at,last_code=excluded.last_code',
+                   (row['dispatch_id'], attempts, now + delay, str(code)[:120]))
+    return attempts, delay
+
+
+def replay_completions(store, *, clock=time.time):
+    """Retry committed worker results after transient chat outages or a runtime restart.
+
+    Called every second. Each receipt has its own schedule: a failed replay waits 5 s, then
+    doubles up to 10 min. A receipt the journal refuses for good (REPLAY_PERMANENT) moves to
+    coordination_completions_dead with one log line. Receipts stored before redaction existed
+    are redacted before they are sent. Logs carry ids and codes only, never the receipt.
+    """
+    from .secret_redaction import redact
+    now = clock()
+    with store.connection() as db:
+        rows = db.execute('SELECT c.dispatch_id, c.payload, r.attempts, r.next_attempt_at '
+                          'FROM coordination_completions c '
+                          'LEFT JOIN coordination_completion_retries r ON r.dispatch_id = c.dispatch_id').fetchall()
     for row in rows:
-        payload = json.loads(row['payload'])
-        channel = ChannelSession(payload['binding'], payload['actor'], '')
-        channel.delegation = payload['delegation']
+        if row['next_attempt_at'] is not None and row['next_attempt_at'] > now:
+            continue
         try:
-            channel.call('finish', **payload['data'])
+            payload = redact(json.loads(row['payload']))
+            channel = ChannelSession(payload['binding'], payload['actor'], '')
+            channel.delegation = payload['delegation']
+            data = payload['data']
+        except (ValueError, TypeError, KeyError):
+            # Unreadable receipt: it can never be sent. Kept as it is for an operator.
+            _dead_letter(store, row, row['payload'], 'INVALID_RECEIPT', now)
+            _replay_log().error('Completion receipt unreadable; moved to dead letters dispatch=%s', row['dispatch_id'])
+            continue
+        try:
+            channel.call('finish', **data)
         except ModelError as error:
-            if error.code not in {'INSTANCE_NOT_RUNNING', 'DISPATCH_NOT_RUNNING', 'DISPATCH_ALREADY_STARTED', 'STALE_ASSIGNMENT', 'DISPATCH_NOT_FOUND', 'not_a_member'}:
+            if error.code in REPLAY_PERMANENT:
+                _dead_letter(store, row, json.dumps(payload), error.code, now)
+                _replay_log().error('Completion refused for good; moved to dead letters dispatch=%s channel=%s code=%s',
+                                    row['dispatch_id'], payload['binding'].get('channel_id'), error.code)
                 continue
-        with store.connection() as db:
-            db.execute('DELETE FROM coordination_completions WHERE dispatch_id=? AND payload=?', (row['dispatch_id'], row['payload']))
+            if error.code not in REPLAY_SETTLED:
+                attempts, delay = _defer(store, row, error.code, now)
+                _replay_log().warning('Completion replay failed dispatch=%s channel=%s code=%s attempt=%d next_in=%ds',
+                                      row['dispatch_id'], payload['binding'].get('channel_id'), error.code,
+                                      attempts, int(delay))
+                continue
+        except Exception as error:  # noqa: BLE001 - one receipt never stops the others
+            attempts, delay = _defer(store, row, type(error).__name__, now)
+            _replay_log().warning('Completion replay errored dispatch=%s error=%s attempt=%d next_in=%ds',
+                                  row['dispatch_id'], type(error).__name__, attempts, int(delay))
+            continue
+        _settle(store, row)
 
 
 def save_attachments(service, files, owner_id):
