@@ -328,6 +328,10 @@ class LanguageModel:
             if result.status == "completed" and getattr(coordination, "deploy_failed", False):
                 # Pushed, but CI failed and nothing went live (TAGGY-3586, 2026-12-13): not done.
                 result = replace(result, status="failed", error_code="ci_failed")
+            elif result.status == "completed" and getattr(coordination, "acceptance_pending", ""):
+                # Delivered, but a required criterion waits for the person: not completed.
+                from ..ledger_state import ACCEPTANCE_PENDING
+                result = replace(result, status="blocked", error_code=ACCEPTANCE_PENDING)
             # Where the time went, so a slow turn shows its bottleneck in the chat itself.
             report += "\n" + clock.line()
             result = replace(result, text=(result.text + "\n\n" if result.text else "") + report)

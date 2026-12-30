@@ -9,6 +9,11 @@ passing criteria stops growing, the agent must re-plan once; if it stalls again 
 is blocked. A large task that passes all its checks also gets one independent, read-only
 review by a fresh model call before it is accepted.
 
+Under ledger_v1 the ledger belongs to the task, not to the turn: state() is stored in the
+journal and restore() gives it to the next turn, so the attempt, re-plan, review, publish and
+time limits hold over every turn, relaunch and hand-off (`bounded`). A limit ends the task with
+the reason. Crew's Build stage uses the same class unbounded, inside its own relay limits.
+
 The ApiAgent loop calls these hooks only when the scheduler's ExecutionPolicy carries
 turn_hooks, so no other scheduler is affected.
 """
@@ -20,6 +25,8 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+
+from . import ledger_state
 
 LEDGER_TOOL = {
     "type": "function",
@@ -167,9 +174,34 @@ class Ledger:
     size: str
 
 
+def _bounded_tool() -> dict:
+    """The Ledger tool of ledger_v1: each criterion also says what it proves."""
+    import copy
+
+    tool = copy.deepcopy(LEDGER_TOOL)
+    tool["function"]["description"] += (
+        " kind says what a criterion proves: implementation, test, deployment, or acceptance (the person's request "
+        "itself works for them).")
+    items = tool["function"]["parameters"]["properties"]["criteria"]["items"]
+    items["properties"]["kind"] = {"type": "string", "enum": list(ledger_state.KINDS)}
+    return tool
+
+
+BOUNDED_SYSTEM = (
+    "\nOne ledger for the whole task: it carries over to later turns with its results and counters, and "
+    "only the person's next message starts new ones. Unit tests, a deployed revision, an HTTP status or a "
+    "response header prove their own criterion, never that the person's request works. Give each criterion "
+    "its kind. When the request is about something seen or done in a browser, include one criterion with "
+    "kind=acceptance for that exact behavior, checked by a command that drives a real browser; if this "
+    "runtime has no browser or no test account, use check null: it is reported as not verified and the "
+    "person confirms it. Never say the request is fixed or verified while that criterion is open. If "
+    "something you do not have prevents the work, call Coordination with operation=blocker and the reason."
+)
+
+
 @dataclass
 class LedgerTurn:
-    """Per-turn state. A new instance is made for every agent turn."""
+    """The ledger hooks of one agent turn; restore() continues the task's earlier turns."""
 
     workspace: str = ""
     ledger: Ledger | None = None
@@ -196,14 +228,45 @@ class LedgerTurn:
     reads_before_plan: int = 0
     # Read-only tool calls since the last change (after the plan).
     reads_since_change: int = 0
+    # ledger_v1: limits end the task, and the state below is kept for the whole task.
+    bounded: bool = False
+    # What the person asked first; decides whether a browser criterion is needed.
+    request: str = ""
+    # Re-plans, seconds and idle turns since the person last wrote.
+    replans_used: int = 0
+    seconds: float = 0.0
+    idle_turns: int = 0
+    turns: int = 1
+    total_seconds: float = 0.0
+    total_attempts: int = 0
+    progress_key: str = ""
+    publish_asked: bool = False
+    # Criterion id -> {status: passed|failed|unverified|reopened|confirmed, source: runtime|person, at, detail}.
+    status: dict[str, dict] = field(default_factory=dict)
+    # Checks that passed while the person saw the feature fail: passing again proves nothing.
+    refuted: list[str] = field(default_factory=list)
+    reports: list[dict] = field(default_factory=list)
+    history: list[str] = field(default_factory=list)
+    allowance_dispatch: str = ""
+    # The person's new message may be another request: action=plan may record a new ledger.
+    new_request: bool = False
+    changed_since_report: bool = True
+    asked_for_change: bool = False
+    # This turn changed something (wrote covers the whole task).
+    turn_wrote: bool = False
+    acceptance_pending: str = ""
+    restored: bool = False
+    clock: object = time.monotonic
+    turn_started: float = 0.0
 
     # The ApiAgent loop calls tools(), system(), handles(), call(), before_tool() and finish().
 
     def tools(self) -> dict:
-        return {"Ledger": LEDGER_TOOL}
+        return {"Ledger": _bounded_tool() if self.bounded else LEDGER_TOOL}
 
     def system(self) -> str:
-        return SYSTEM + PUBLISH_SYSTEM.get(self.publish, "")
+        return (SYSTEM + (BOUNDED_SYSTEM if self.bounded else "") + PUBLISH_SYSTEM.get(self.publish, "")
+                + (self._resume_note() if self.restored else ""))
 
     def handles(self, name: str) -> bool:
         return name == "Ledger"
@@ -214,11 +277,14 @@ class LedgerTurn:
             return self._show()
         if action not in {"plan", "replan"}:
             return "Error: LEDGER_INVALID: action must be plan, replan or show."
-        if action == "plan" and self.ledger and (self.attempts or self.wrote):
+        if action == "plan" and self.ledger and (self.attempts or self.wrote or self.restored) and not self.new_request:
             return "Error: LEDGER_EXISTS: the plan is recorded; use action=replan with a reason to change it."
         if action == "replan":
             if not self.ledger:
                 return "Error: LEDGER_INVALID: record the plan with action=plan first."
+            if self.bounded and self.replans_used >= MAX_REPLANS and not self._withheld():
+                return ("Error: LEDGER_REPLAN_LIMIT: the plan was already revised since the person last wrote. Work "
+                        "within it, or finish and state exactly what prevents completion.")
             reason = str(arguments.get("reason") or "").strip()
             if not reason:
                 return "Error: LEDGER_INVALID: replan needs a reason."
@@ -226,11 +292,28 @@ class LedgerTurn:
             ledger = self._parse(arguments)
         except ValueError as error:
             return f"Error: LEDGER_INVALID: {error}"
+        if self.bounded:
+            problem = self._acceptance_problem(ledger, action)
+            if problem:
+                return problem
         if action == "replan":
             self.replans.append(str(arguments.get("reason")).strip()[:500])
+            self.replans_used += 1
             self.stalls, self.best = 0, -1
         else:
+            if self.ledger and self.new_request:
+                self._note("New plan for the person's new message. The earlier plan was: " + self._summary())
+                self.status, self.last, self.approved, self.refuted, self.wrote = {}, {}, False, [], False
+                self.replans = []
             self.original = [dict(item) for item in ledger.criteria]
+        self.new_request = False
+        # A changed check has proved nothing yet; an unchanged criterion keeps its evidence.
+        before = {item["id"]: item for item in (self.ledger.criteria if self.ledger else [])}
+        for item in ledger.criteria:
+            old = before.get(item["id"])
+            if old and old["check"] != item["check"] and self.status.get(item["id"], {}).get("status") == "passed":
+                self.status[item["id"]] = self._mark("unverified", "runtime", "the check changed")
+        self.status = {key: value for key, value in self.status.items() if key in {i["id"] for i in ledger.criteria}}
         self.ledger = ledger
         checks = sum(1 for item in ledger.criteria if item["check"])
         manual = [item["id"] for item in ledger.criteria if not item["check"]]
@@ -282,6 +365,8 @@ class LedgerTurn:
                         "files again: read only the lines you are about to change (sed -n 'a,bp' file, "
                         "grep -n). Reading resumes after a change.")
         self.wrote = self.wrote or writes
+        self.turn_wrote = self.turn_wrote or writes
+        self.changed_since_report = self.changed_since_report or writes
         return None
 
     async def finish(self, text: str, run, ask, emit, model: str = ""):
@@ -302,7 +387,28 @@ class LedgerTurn:
                 return "accept", text
             return "continue", ("You changed files without a ledger. Call Ledger with action=plan "
                                 "describing what you changed and how to check it, then finish again.")
+        if self.bounded and self._withheld():
+            return self._continue(text, {}, (
+                f"The check of {', '.join(self._withheld())} was not kept because it looked like it held a credential. "
+                "Call Ledger with action=replan and give a check that reads the credential at run time."))
+        if self.bounded and self.new_request and not self.turn_wrote:
+            # The person asked something about the task and nothing was changed: answer it. What
+            # still waits for them stays open.
+            waiting = self._open_acceptance()
+            return "accept", text + (f"\n\n{waiting}" if waiting else "")
+        if self.bounded and self.reports and not self.changed_since_report:
+            if self.asked_for_change:
+                return self._stop(text, {}, "LEDGER_REPORT_UNRESOLVED",
+                                  "you reported that this still fails, and no change was found that would fix it. "
+                                  "What was found is below.")
+            self.asked_for_change = True
+            return self._continue(text, {}, (
+                "The person reported that this still fails, and nothing changed since: \""
+                + self.reports[-1]["text"][:400] + "\". Find why the earlier checks passed while the person sees it "
+                "fail, and fix it. If something you do not have prevents that, call Coordination with "
+                "operation=blocker and the exact reason."))
         self.attempts += 1
+        self.total_attempts += 1
         results: dict[str, tuple[bool, str]] = {}
         for item in self.ledger.criteria:
             if not item["check"]:
@@ -317,6 +423,13 @@ class LedgerTurn:
                 return "stop", ModelResult("blocked", self._report(text, results, "BLOCKED: this runtime cannot "
                                            "run the ledger checks (no shell)."), error_code="LEDGER_CHECKS_UNAVAILABLE")
             results[item["id"]] = (not output.startswith("Error:") and "[exit code " not in output, output)
+            if self.bounded:
+                if results[item["id"]][0] and item["check"] in self.refuted:
+                    results[item["id"]] = (False, "This same check passed before and the person still saw the "
+                                           "feature fail, so it does not prove the criterion. Use a check that "
+                                           "reproduces what the person sees, or null if only they can check it.")
+                ok, output = results[item["id"]]
+                self.status[item["id"]] = self._mark("passed" if ok else "failed", "runtime", "" if ok else output)
         self.last = results
         passed = sum(1 for ok, _ in results.values() if ok)
         failing = [key for key, (ok, _) in results.items() if not ok]
@@ -325,8 +438,12 @@ class LedgerTurn:
             if self.ledger.size == "large" and not self.approved:
                 verdict = await self._review(text, run, ask, emit, model)
                 if verdict is not None:
-                    return "continue", ("All checks pass, but the independent review asks for changes. "
-                                        "Address them, then finish again:\n" + verdict)
+                    if self.bounded and self.reviews >= MAX_REVIEWS:
+                        return self._stop(text, results, "LEDGER_REVIEW_REJECTED",
+                                          "the independent review still asks for changes:\n" + verdict)
+                    return self._continue(text, results, (
+                        "All checks pass, but the independent review asks for changes. "
+                        "Address them, then finish again:\n" + verdict))
                 self.approved = True
             if self.publish in PUBLISH_SYSTEM and self.wrote:
                 outcome = self._publish(text, results, run, emit)
@@ -334,7 +451,10 @@ class LedgerTurn:
                     return outcome
             elif self.publish == "off" and self.wrote:
                 self.unpublished_state = self._git_outcome(run)
-            return "accept", self._report(text, results, None)
+            return "accept", self._report(text, results, self._open_acceptance())
+        if self.bounded and self.attempts >= MAX_ATTEMPTS:
+            return self._stop(text, results, "LEDGER_ATTEMPTS_EXHAUSTED",
+                              f"checks still fail after {self.attempts} attempts since your last message.")
         if self.attempts >= MAX_ATTEMPTS:
             details = "\n\n".join(f"Criterion {key} failed: `{self._check(key)}`\n{_tail(results[key][1])}"
                                   for key in failing)
@@ -347,11 +467,16 @@ class LedgerTurn:
         details = "\n\n".join(f"Criterion {key} failed: `{self._check(key)}`\n{_tail(results[key][1])}"
                               for key in failing)
         if self.stalls >= STALL_LIMIT:
-            return "continue", (f"No progress in {self.stalls} attempts: the same checks keep failing. "
-                                "Step back, call Ledger with action=replan and a reason, try a different "
-                                "approach, then finish again.\n\n" + details)
-        return "continue", (f"The runtime ran your checks: {passed} of {len(results)} pass. Fix the failures, "
-                            "then finish again.\n\n" + details)
+            if self.bounded and self.replans_used >= MAX_REPLANS:
+                return self._stop(text, results, "LEDGER_STALLED",
+                                  "the same checks keep failing after re-planning.")
+            return self._continue(text, results, (
+                f"No progress in {self.stalls} attempts: the same checks keep failing. "
+                "Step back, call Ledger with action=replan and a reason, try a different "
+                "approach, then finish again.\n\n" + details))
+        return self._continue(text, results, (
+            f"The runtime ran your checks: {passed} of {len(results)} pass. Fix the failures, "
+            "then finish again.\n\n" + details))
 
     def _publish(self, text, results, run, emit):
         """Verify the commit (and push) the Publish setting asks for. None when it is done."""
@@ -377,16 +502,277 @@ class LedgerTurn:
             emit("activity", {"text": "Ledger: " + ("committed and pushed" if self.publish == "push" else "committed")
                               + ", verified by the runtime"})
             return None
-        self.publish_attempts += 1
         key, (_ok, output) = next((key, value) for key, value in self.published.items() if not value[0])
-        if self.publish_attempts >= MAX_PUBLISH_ATTEMPTS:
-            self.publish_attempts = 0
+        if self.bounded:
+            # The first request to publish is a normal step (agents are told to wait for it), not a failure.
+            self.publish_attempts += 1 if self.publish_asked else 0
+            self.publish_asked = True
+            if self.publish_attempts >= MAX_PUBLISH_ATTEMPTS:
+                return self._stop(text, results, "LEDGER_PUBLISH_FAILED",
+                                  f"publishing did not complete after {self.publish_attempts} attempts ({key} check failed).")
+        else:
+            self.publish_attempts += 1
+            if self.publish_attempts >= MAX_PUBLISH_ATTEMPTS:
+                self.publish_attempts = 0
         emit("activity", {"text": f"Ledger: publishing not complete ({key})"})
         task = ("commit your changes" if self.publish == "commit"
                 else "commit your changes and push them to main")
-        return "continue", (f"All checks pass{' and the review approved' if self.approved else ''}. Publishing "
-                            f"is on for this chat: {task} as described in your instructions, then finish "
-                            f"again. The runtime's {key} check says:\n{_tail(output)}")
+        return self._continue(text, results, (
+            f"All checks pass{' and the review approved' if self.approved else ''}. Publishing "
+            f"is on for this chat: {task} as described in your instructions, then finish "
+            f"again. The runtime's {key} check says:\n{_tail(output)}"))
+
+    # --- limits ------------------------------------------------------------------------------
+
+    def _continue(self, text, results, feedback):
+        """Back to the agent, unless the task has used its time."""
+        if self.bounded and self._spent() >= ledger_state.MAX_TASK_SECONDS:
+            return self._stop(text, results, "LEDGER_BUDGET_EXHAUSTED", self._budget_text())
+        return "continue", feedback
+
+    def _stop(self, text, results, code, why):
+        from .language_models.contracts import ModelResult
+
+        self._note(f"Stopped ({code}): {why}")
+        return "stop", ModelResult("blocked", self._report(text, results, f"BLOCKED: {why}"), error_code=code)
+
+    def _spent(self) -> float:
+        """Agent seconds since the person last wrote, over every turn."""
+        return self.seconds + (self.clock() - self.turn_started if self.turn_started else 0.0)
+
+    def _budget_text(self) -> str:
+        return (f"the task used its {round(ledger_state.MAX_TASK_SECONDS / 60)} minutes of agent time since your last "
+                "message without finishing.")
+
+    def at_limit(self, text: str = ""):
+        """The turn reached its limit. None: a successor may go on. Otherwise the task ends here, with why."""
+        if not self.bounded:
+            return None
+        key = self._progress()
+        self.idle_turns = self.idle_turns + 1 if key == self.progress_key else 0
+        self.progress_key = key
+        if self._spent() >= ledger_state.MAX_TASK_SECONDS:
+            code, why = "LEDGER_BUDGET_EXHAUSTED", self._budget_text()
+        elif self.idle_turns >= ledger_state.MAX_IDLE_TURNS:
+            code, why = "LEDGER_NO_PROGRESS", (
+                f"{self.idle_turns} turns in a row changed no file, made no commit, passed no new check and found no "
+                "new failure.")
+        else:
+            return None
+        return self._stop(text, self.last, code, why)[1]
+
+    def _progress(self) -> str:
+        """Changes only with observable work: files, commits, the plan, passing checks, new failures."""
+        seen = ledger_state.workspace_fingerprint(self.workspace, self._nested_repos())
+        return ledger_state.digest(
+            seen or time.time_ns(),   # a folder that cannot be read is not proof of an idle turn
+            json.dumps(self.ledger.criteria if self.ledger else None, sort_keys=True),
+            sorted((key, item["status"], item.get("fingerprint", "")) for key, item in self.status.items()))
+
+    # --- the person's request and what is still open -------------------------------------------
+
+    def _acceptance_problem(self, ledger: Ledger, action: str) -> str | None:
+        """A browser request keeps a criterion only a browser, or the person, can satisfy."""
+        if not ledger_state.browser_request(self.request or ledger.goal):
+            return None
+        weak = [item["id"] for item in ledger.criteria if item["kind"] == "acceptance"
+                and item["check"] and not ledger_state.browser_check(item["check"])]
+        if weak:
+            return (f"Error: LEDGER_ACCEPTANCE_WEAK: {', '.join(weak)}: the request is about what a person sees or does "
+                    "in a browser, and this check does not open one. Keep it as kind=test or deployment, and give the "
+                    "acceptance criterion a check that drives a real browser, or null for the person to confirm.")
+        if not any(item["kind"] == "acceptance" for item in ledger.criteria):
+            return ("Error: LEDGER_ACCEPTANCE_REQUIRED: the request is about what a person sees or does in a browser. "
+                    "Add one criterion with kind=acceptance for that exact behavior: a check that drives a real browser, "
+                    "or null when this runtime has none (it stays unverified until the person confirms it).")
+        if action == "replan" and self.ledger:
+            kept = {item["id"] for item in ledger.criteria if item["kind"] == "acceptance"}
+            dropped = [item["id"] for item in self.ledger.criteria if item["kind"] == "acceptance" and item["id"] not in kept]
+            if dropped:
+                return (f"Error: LEDGER_ACCEPTANCE_DROPPED: {', '.join(dropped)}: a re-plan keeps the acceptance criteria "
+                        "of the person's request (same id, kind=acceptance).")
+        return None
+
+    def _open(self) -> list[dict]:
+        """Criteria only the person can settle and has not."""
+        return [item for item in self.ledger.criteria if not item["check"]
+                and self.status.get(item["id"], {}).get("status") != "confirmed"]
+
+    def _open_acceptance(self) -> str | None:
+        """With criteria left to the person the task waits for them; it is not reported as done."""
+        self.acceptance_pending = ""
+        waiting = self._open() if self.bounded and self.wrote else []
+        if not waiting:
+            return None
+        for item in waiting:
+            if self.status.get(item["id"], {}).get("status") != "reopened" or self.changed_since_report:
+                self.status[item["id"]] = self._mark("unverified", "runtime", "only the person can check it")
+        self.acceptance_pending = ("Please check, then reply that it works or what still fails: "
+                                   + "; ".join(item["text"] for item in waiting))[:1000]
+        return ("NOT VERIFIED YET: the automated checks below passed, but they do not prove that your request works. "
+                "This runtime could not check: " + "; ".join(item["text"] for item in waiting)
+                + ". Please try it and reply with the result.")
+
+    # --- state kept for the whole task ---------------------------------------------------------
+
+    def _mark(self, status, source, detail="") -> dict:
+        from .language_models.task_context import error_excerpt, fingerprint
+
+        entry = {"status": status, "source": source, "at": int(time.time())}
+        if detail:
+            entry["detail"] = error_excerpt(detail, 300) or str(detail)[-300:]
+            if status == "failed":
+                entry["fingerprint"] = fingerprint("", 1, entry["detail"])
+        return entry
+
+    def _note(self, line: str) -> None:
+        self.history = (self.history + [time.strftime("%Y-%m-%d %H:%M ", time.gmtime()) + str(line)[:400]])[-12:]
+
+    def _withheld(self) -> list[str]:
+        return [item["id"] for item in (self.ledger.criteria if self.ledger else []) if item.get("withheld")]
+
+    def _summary(self) -> str:
+        return self.ledger.goal[:200] + " (" + ", ".join(
+            f"{item['id']}: {self.status.get(item['id'], {}).get('status', 'not run')}" for item in self.ledger.criteria) + ")"
+
+    def state(self) -> dict | None:
+        """The task's authoritative ledger. Statuses come from the runtime's checks or the person only."""
+        if not self.bounded:
+            return None
+        criteria = [item if ledger_state.storable(item["check"]) else {**item, "check": None, "withheld": True}
+                    for item in (self.ledger.criteria if self.ledger else [])]
+        return {
+            "schema": ledger_state.SCHEMA, "request": self.request[:2000],
+            "ledger": {"goal": self.ledger.goal, "criteria": criteria, "steps": self.ledger.steps,
+                       "size": self.ledger.size} if self.ledger else None,
+            "original": [item for item in self.original or [] if ledger_state.storable(item["check"])],
+            "status": self.status, "refuted": self.refuted[-12:], "reports": self.reports[-5:], "history": self.history,
+            "replans": self.replans[-6:], "replans_used": self.replans_used, "attempts": self.attempts, "best": self.best,
+            "stalls": self.stalls, "reviews": self.reviews, "approved": self.approved, "review_note": self.review_note,
+            "publish_attempts": self.publish_attempts, "publish_asked": self.publish_asked,
+            "published": {key: ok for key, (ok, _) in self.published.items()},
+            "seconds": round(self._spent(), 1), "idle_turns": self.idle_turns, "progress_key": self.progress_key,
+            "turns": self.turns, "total_attempts": self.total_attempts,
+            "total_seconds": round(self.total_seconds + self._spent() - self.seconds, 1),
+            "wrote": self.wrote, "written": sorted(self.written)[:60], "started": self.started,
+            "changed_since_report": self.changed_since_report, "new_request": self.new_request,
+            "allowance_dispatch": self.allowance_dispatch, "question": self.acceptance_pending,
+        }
+
+    def restore(self, task: dict | None, dispatch: dict | None = None, checkpoint: dict | None = None) -> None:
+        """Continue the task: its stored ledger, and what the person wrote since.
+
+        task: the journal's record of the task revision. dispatch: this execution's record there.
+        A successor or relaunch keeps every counter. A turn the person started gets a new allowance."""
+        if not self.bounded:
+            return
+        task, dispatch = task or {}, dispatch or {}
+        person = task.get("person") if isinstance(task.get("person"), dict) else {}
+        message = str(person.get("message") or "")
+        by_person = not dispatch.get("auto_successor") and not task.get("scheduler_handoffs")
+        saved = self._stored(task.get("scheduler_state")) or (checkpoint or {}).get("scheduler_state")
+        if not saved:
+            # The delivered task was DONE and the person wrote again: the same request only when they say so.
+            prior = self._stored(task.get("prior_scheduler_state"))
+            saved = prior if prior and ledger_state.reports_failure(message) else None
+        self.turn_started = self.clock()
+        if not isinstance(saved, dict) or saved.get("schema") != ledger_state.SCHEMA:
+            self.request = str(person.get("request") or "")
+            self.allowance_dispatch = str(dispatch.get("id") or "")
+            self.progress_key = self._progress()
+            return
+        self._load(saved)
+        if by_person and str(dispatch.get("id") or "") != self.allowance_dispatch:
+            self.allowance_dispatch = str(dispatch.get("id") or "")
+            self._person_wrote(message)
+
+    @staticmethod
+    def _stored(record):
+        if isinstance(record, dict) and (record.get("scheduler") or {}).get("id") == ledger_state.SCHEDULER_ID:
+            return record.get("state")
+        return None
+
+    def _load(self, saved: dict) -> None:
+        kept = saved.get("ledger")
+        # A Chat API without scheduler_state support keeps it inside the checkpoint and blanks the nested
+        # criteria. The counters still hold; the plan is then recorded again.
+        if isinstance(kept, dict) and kept.get("criteria") and all(
+                isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
+                and item.get("kind") in ledger_state.KINDS and "check" in item for item in kept["criteria"]):
+            self.ledger = Ledger(str(kept.get("goal") or ""), [dict(item) for item in kept["criteria"]],
+                                 list(kept.get("steps") or []), str(kept.get("size") or "small"))
+            self.original = [dict(item) for item in saved.get("original") or [] if isinstance(item, dict)] or None
+            self.restored = True
+        for name in ("status", "refuted", "reports", "history", "replans", "replans_used", "attempts", "best", "stalls",
+                     "reviews", "approved", "review_note", "publish_attempts", "publish_asked", "seconds", "idle_turns",
+                     "progress_key", "total_attempts", "total_seconds", "wrote", "started", "request",
+                     "changed_since_report", "new_request", "allowance_dispatch"):
+            if saved.get(name) is not None:
+                setattr(self, name, saved[name])
+        if not self.ledger:
+            self.status, self.approved, self.new_request = {}, False, False
+        self.written = set(saved.get("written") or [])
+        self.turns = int(saved.get("turns") or 0) + 1
+
+    def _person_wrote(self, message: str) -> None:
+        """A new message is new evidence: a new allowance, and the open criteria follow what it says."""
+        self.attempts = self.stalls = self.reviews = self.publish_attempts = self.replans_used = self.idle_turns = 0
+        self.best, self.seconds, self.publish_asked = -1, 0.0, False
+        self.progress_key = self._progress()
+        if not self.ledger:
+            return
+        if ledger_state.reports_failure(message):
+            self._reopen(message)
+        elif ledger_state.confirms(message):
+            for item in self._open():
+                self.status[item["id"]] = self._mark("confirmed", "person", message[:300])
+            self.refuted, self.changed_since_report = [], True
+            self._note("The person confirmed it works: " + message[:200])
+        else:
+            self.new_request = True
+            self._note("The person wrote: " + message[:300])
+
+    def _reopen(self, message: str) -> None:
+        """The person still sees the failure: reopen what it contradicts, keep all other evidence."""
+        targets = [item for item in self.ledger.criteria if item["kind"] == "acceptance"]
+        if not targets:
+            targets = [{"id": "reported", "text": "What the person reported no longer happens: " + message[:300],
+                        "check": None, "kind": "acceptance"}]
+            self.ledger.criteria.extend(targets)
+        for item in targets:
+            if item["check"] and self.status.get(item["id"], {}).get("status") == "passed":
+                self.refuted.append(item["check"])
+            self.status[item["id"]] = self._mark("reopened", "person", message[:300])
+        self.reports.append({"text": message[:500], "at": int(time.time())})
+        self.approved, self.changed_since_report, self.new_request = False, False, False
+        self._note("The person reported it still fails: " + message[:300])
+
+    def _resume_note(self) -> str:
+        """What the next turn needs: the ledger as it stands, not a reason to investigate again."""
+        rows = []
+        for item in self.ledger.criteria:
+            seen = self.status.get(item["id"], {})
+            rows.append(f"- {item['id']} [{item['kind']}] {seen.get('status', 'not run')}: {item['text']}"
+                        + (f" (`{item['check']}`)" if item["check"] else " (no command; the person confirms it)")
+                        + (f"\n  {seen['source']}: {seen['detail']}" if seen.get("detail") else ""))
+        lines = ["", "", f"This task's ledger (turn {self.turns}; results are from the runtime or the person). Continue "
+                 "from it: do not repeat finished steps or investigate again what it already answers.",
+                 "Goal: " + self.ledger.goal, *rows]
+        if self.ledger.steps:
+            lines.append("Plan: " + "; ".join(self.ledger.steps))
+        if self.history:
+            lines.append("History:\n" + "\n".join("- " + line for line in self.history))
+        left = max(0, round((ledger_state.MAX_TASK_SECONDS - self.seconds) / 60))
+        lines.append(f"Used since the person last wrote: {self.attempts} of {MAX_ATTEMPTS} check attempts, "
+                     f"{self.replans_used} of {MAX_REPLANS} re-plans, {self.reviews} of {MAX_REVIEWS} reviews, "
+                     f"{self.publish_attempts} of {MAX_PUBLISH_ATTEMPTS} publish attempts; about {left} minutes left.")
+        if self.reports and not self.changed_since_report:
+            lines.append("The person says it still fails: \"" + self.reports[-1]["text"] + "\". The earlier checks did not "
+                         "show that. First explain the difference between what they checked and what the person sees.")
+        elif self.new_request:
+            lines.append("The person wrote again. If it asks for different work, call Ledger with action=plan for a new "
+                         "plan; otherwise continue this one.")
+        return "\n".join(lines)[:9000]
 
     def _git_outcome(self, run) -> str:
         """With Publish off the person may still ask the agent to commit or push: read what git shows."""
@@ -570,13 +956,20 @@ class LedgerTurn:
             return "No ledger recorded yet."
         return json.dumps({"goal": self.ledger.goal, "criteria": self.ledger.criteria, "steps": self.ledger.steps,
                            "size": self.ledger.size, "attempts": self.attempts, "replans": self.replans,
+                           **({"status": self.status, "reports": self.reports} if self.bounded else {}),
                            "last_results": {key: ok for key, (ok, _) in self.last.items()}}, indent=1)
 
     def _report(self, text: str, results: dict, headline: str | None) -> str:
+        if not self.ledger:
+            return f"{headline}\n\n{text}\n\nNo plan was recorded." if headline else text
         lines = ["", "Ledger (Plan, Build, Verify), checked by the runtime:"]
         for item in self.ledger.criteria:
             if not item["check"]:
-                lines.append(f"- [for you to check] {item['id']}: {item['text']}")
+                seen = self.status.get(item["id"], {})
+                label = ("confirmed by you" if seen.get("status") == "confirmed" else
+                         "NOT VERIFIED, you reported it failing" if seen.get("status") == "reopened" else
+                         "NOT VERIFIED, for you to check" if self.bounded else "for you to check")
+                lines.append(f"- [{label}] {item['id']}: {item['text']}")
             elif item["id"] in results:
                 ok, output = results[item["id"]]
                 lines.append(f"- [{'pass' if ok else 'FAIL'}] {item['id']}: {item['text']} (`{item['check']}`)")
@@ -640,8 +1033,11 @@ class LedgerTurn:
                 raise ValueError(f"criterion {key} needs a text")
             if check and (len(check) > 1000 or _TRIVIAL.match(check)):
                 raise ValueError(f"criterion {key}: the check must be a real command that can fail")
+            kind = entry.get("kind") or "test"
+            if kind not in ledger_state.KINDS:
+                raise ValueError(f"criterion {key}: kind must be one of {', '.join(ledger_state.KINDS)}")
             ids.add(key)
-            criteria.append({"id": key, "text": label[:500], "check": check})
+            criteria.append({"id": key, "text": label[:500], "check": check, "kind": kind})
         steps = arguments.get("steps") or []
         if not isinstance(steps, list):
             raise ValueError("steps must be a list")
@@ -667,7 +1063,7 @@ def _has_changes(diff: str) -> bool:
 
 
 def ledger_turn_hooks(identity, parameters=None) -> LedgerTurn:
-    """The factory the ledger_v1 ExecutionPolicy names: fresh state for every turn."""
+    """The factory the ledger_v1 ExecutionPolicy names. The agent loop then calls restore()."""
     publish = (parameters or {}).get("publish", "push")
     return LedgerTurn(workspace=str(getattr(identity, "workspace", "") or ""),
-                      publish=publish if publish in PUBLISH_SYSTEM else "off")
+                      publish=publish if publish in PUBLISH_SYSTEM else "off", bounded=True)

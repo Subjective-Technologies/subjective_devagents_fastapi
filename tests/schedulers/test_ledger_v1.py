@@ -358,7 +358,8 @@ def test_a_blocked_or_failed_attempt_is_started_again_for_the_same_agent():
     from subjective_devagents_fastapi.schedulers.models import Action, Assignment, ExecutionOutcome
     ledger = LedgerV1()
     assignment = Assignment('ai_coder', None, (), parameters=())
-    for status, code in (('blocked', 'LEDGER_REVIEW_REJECTED'), ('failed', 'incomplete_provider_output')):
+    # The ledger's own limits stop the task instead: test_ledger_v1_bounded.py.
+    for status, code in (('blocked', 'PUBLICATION_SCOPE_CONFLICT'), ('failed', 'incomplete_provider_output')):
         again = ledger.on_outcome(ExecutionOutcome(status, error_code=code, assignment=assignment))
         assert (again.action, again.agents, again.stage) == (Action.HANDOFF, ('ai_coder',), 'build')
     assert ledger.on_outcome(ExecutionOutcome('blocked', decision_id='q1', assignment=assignment)).action == \

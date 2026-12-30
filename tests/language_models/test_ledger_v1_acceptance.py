@@ -61,10 +61,8 @@ SCRIPTS = {
          ('Ledger', {**PLAN, 'action': 'replan', 'reason': 'try again'})),
         (lambda m: 'Ledger recorded' in last_tool(m), 'Done.'),
         (None, 'Done.'),
+        # The same check fails after the one re-plan: the task stops here with the reason.
         (None, 'Done.'),
-        (lambda m: 'action=replan' in last_user(m),
-         ('Write', {'file_path': 'value.txt', 'content': 'after\n'})),
-        (lambda m: 'Wrote' in last_tool(m), 'Fixed: value is after.'),
     ],
     'question': [
         (None, ('Read', {'file_path': 'value.txt'})),
@@ -220,9 +218,10 @@ def test_ledger_v1_plans_builds_and_runtime_verifies(tmp_path, monkeypatch, scen
             assert (workspace / 'value.txt').read_text() == 'after\n'
             assert f'[pass] value: value.txt is exactly after (`{CHECK}`)' in text
         elif scenario == 'stalled':
-            assert len(items) == 1 and item['status'] == 'COMPLETED', [entry['status'] for entry in items]
-            assert state['task']['scheduler_outcome'] == 'completed'
-            assert (workspace / 'value.txt').read_text() == 'after\n'
+            assert len(items) == 1 and item['status'] == 'BLOCKED', [entry['status'] for entry in items]
+            assert state['task']['status'] == 'BLOCKED' and state['task']['scheduler_outcome'] == 'blocked'
+            assert text.startswith('BLOCKED: the same checks keep failing after re-planning.')
+            assert '[FAIL] value' in text and 'Re-planned: try again' in text
         else:
             assert item['status'] == 'COMPLETED', item
             assert 'value.txt says before.' in text and 'Ledger (Plan' not in text

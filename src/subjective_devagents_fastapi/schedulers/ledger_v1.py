@@ -13,6 +13,12 @@ and gives large changes one independent read-only review. Built on these finding
 - Khatua et al., CooperBench (arXiv 2601.13295) and Jwalapuram et al., The Illusion of
   Multi-Agent Advantage (arXiv 2606.13003): several writers lose to one.
 
+The ledger, its evidence and its counters belong to the task, not to one turn (TAGGY-3670): they are
+kept in the task's journal record. A technical failure still gets a fresh turn, and a turn that ran out
+of time a successor, but attempts, re-plans, reviews, publish attempts, idle turns and agent time are
+one allowance since the person last wrote. Used up, the task stops with the reason. A criterion only
+the person can check leaves the task waiting for them, never done.
+
 Settings per chat (the dialog shown when the strategy is picked): Owner, and Publish
 (off, commit, or commit and push, each verified by the runtime). Outcome mapping is the same as simple_v1. Agent choice too, except that a message that
 addresses nobody in a channel of several AI users goes to the Coder (or, without one, to an
@@ -53,6 +59,13 @@ class LedgerV1(SimpleV1):
     )
 
     def on_outcome(self, result):
+        # A limit of the task's ledger, criteria that wait for the person, or a blocker the agent
+        # recorded (no error code): a fresh turn meets the same wall, so the task stops with the
+        # reason. The ledger's counters belong to the task; only the person's next message resets them.
+        if result.status == 'blocked' and (
+                not result.error_code or result.error_code.startswith('LEDGER_')
+                or result.error_code == 'FUNCTIONAL_ACCEPTANCE_PENDING'):
+            return super().on_outcome(result)
         assignment = result.assignment
         again = relaunch(result, getattr(assignment, 'agent_id', None), 'build')
         return again or super().on_outcome(result)

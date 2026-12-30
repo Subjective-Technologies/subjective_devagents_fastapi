@@ -606,6 +606,8 @@ class ChannelSession:
         self.publication_target = None
         self.publication_results = []
         self.publication_problem = None
+        # What the person must confirm before the task counts as done (ledger_v1); '' when nothing.
+        self.acceptance_pending = ''
         self._commit_observations = {}
         self._pending_commits = []
         self.scheduler_assignment = None
@@ -1083,6 +1085,12 @@ class ChannelSession:
         checkpoint = (task.get('checkpoints') or {}).get(self.actor)
         return checkpoint if isinstance(checkpoint, dict) else None
 
+    def task_record(self):
+        """The journal's record of this task revision and of this execution, for the strategy."""
+        state = self._state or {}
+        return {'task': state.get('task') or {},
+                'dispatch': (state.get('dispatches') or {}).get(self.binding['dispatch_id']) or {}}
+
     def checkpoint(self, checkpoint):
         """Persist a structured checkpoint in the journal (best effort, never blocks the work)."""
         if not self.can_execute():
@@ -1118,7 +1126,9 @@ class ChannelSession:
         parts = [self.security_policy]
         checkpoint = self.previous_checkpoint
         if checkpoint:
-            parts.append("Previous turn checkpoint:\n" + render_checkpoint(checkpoint, 3000))
+            # The strategy's state has its own note (hooks.system); it would fill this one.
+            parts.append("Previous turn checkpoint:\n" + render_checkpoint(
+                {key: value for key, value in checkpoint.items() if key != 'scheduler_state'}, 3000))
         for decision in list((state.get('decisions') or {}).values())[-20:]:
             if (decision.get('task_revision') == revision and decision.get('asked_by') == self.actor
                     and decision.get('status') == 'RESOLVED'):
@@ -1150,6 +1160,8 @@ class ChannelSession:
         }.get(status, 'failed')
         if error_code == 'service_restarted':
             implementation = 'interrupted'
+        if status == 'completed' and self.acceptance_pending:
+            implementation = 'finished, not verified: waiting for you to confirm that it works'
         tests = ('failed checks observed' if False in self.direct_checks else
                  'passed' if self.direct_checks else 'no test result observed')
         commits = ', '.join(sha[:12] for sha in self.direct_commits[-5:]) or 'no commit observed'

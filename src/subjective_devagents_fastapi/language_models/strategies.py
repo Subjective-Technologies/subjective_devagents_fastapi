@@ -1280,9 +1280,14 @@ def coordinated_checkpoint(progress: dict, reason: str, identity, coordination=N
     from .task_context import build_checkpoint
     previous = getattr(coordination, "previous_checkpoint", None) if coordination else None
     role = getattr(coordination, "agent_role", None) if coordination else None
-    return build_checkpoint(progress.get("messages") or [], progress.get("first_of_turn", 0), progress.get("edited"),
-                            identity.workspace, reason=reason, role=role, previous=previous,
-                            rounds=progress.get("rounds", 0), repositories=not identity.ssh_host)
+    checkpoint = build_checkpoint(progress.get("messages") or [], progress.get("first_of_turn", 0), progress.get("edited"),
+                                  identity.workspace, reason=reason, role=role, previous=previous,
+                                  rounds=progress.get("rounds", 0), repositories=not identity.ssh_host)
+    keep = getattr(progress.get("hooks"), "state", None)
+    state = keep() if keep else None
+    if state:
+        checkpoint["scheduler_state"] = state
+    return checkpoint
 
 
 def continuation_summary(progress: dict, reason: str, identity, transport=None, coordination=None) -> str:
@@ -1325,7 +1330,8 @@ class ApiAgent(ModelStrategy):
                 checkpoint = coordinated_checkpoint(progress, result.error_code or result.status,
                                                     request.identity, request.coordination)
                 checkpoint["context"] = progress.get("context_stats") or {}
-                summary = render_checkpoint(checkpoint, CONTINUATION_SUMMARY_LIMIT)
+                summary = render_checkpoint({key: value for key, value in checkpoint.items() if key != "scheduler_state"},
+                                            CONTINUATION_SUMMARY_LIMIT)
             except Exception:  # noqa: BLE001 - a summary must never hide the failure itself
                 checkpoint, summary = None, ""
             if summary:
@@ -1454,6 +1460,10 @@ class ApiAgent(ModelStrategy):
                 "A search that does not edit or run a check ends the turn."
             )
         if hooks:
+            restore = getattr(hooks, "restore", None)
+            if restore:   # the strategy's own state for this task, kept over its earlier turns
+                known = coordination.task_record()
+                restore(known["task"], known["dispatch"], coordination.previous_checkpoint)
             messages[0]["content"] += "\n" + hooks.system()
         messages += [{"role": m.role, "content": m.content} for m in request.history]
         if request.attachments:
@@ -1477,7 +1487,8 @@ class ApiAgent(ModelStrategy):
         # Repositories as they were before the first Bash command; None until one runs.
         snapshot: dict | None = None
         edited: set[str] = set()
-        progress.update(messages=messages, first_of_turn=first_of_turn, edited=edited, transport=transport, rounds=0)
+        progress.update(messages=messages, first_of_turn=first_of_turn, edited=edited, transport=transport, rounds=0,
+                        hooks=hooks)
         from .task_context import ContextBudget, breakdown, compact_tool_results, estimate_tokens
         budget = ContextBudget()
         stats = progress.setdefault("context_stats", {"compaction_count": 0, "tool_output_tokens_dropped": 0,
@@ -1504,6 +1515,15 @@ class ApiAgent(ModelStrategy):
             if not (coordination and not scoping and slowest_answer > 0
                     and getattr(coordination, "successor_available", False)):
                 return None
+            at_limit = getattr(hooks, "at_limit", None)
+            said = next((m["content"] for m in reversed(messages[first_of_turn:]) if m.get("role") == "assistant"
+                         and isinstance(m.get("content"), str) and m["content"].strip()), "")
+            ended = at_limit(short(said, 2000)) if at_limit else None
+            if ended:
+                # The strategy's own limits for the whole task: another turn is not allowed.
+                emit("activity", {"text": "Ledger: " + short(ended.text.split("\n", 1)[0], 200)})
+                self._checkpoint(progress, request, "task_limit")
+                return ended
             emit("turn_limit_handoff", {"timeout_s": request.timeout, "rounds": progress.get("rounds", 0)})
             emit("activity", {"text": f"Reached {limit or f'the {round(request.timeout / 60)}-minute turn limit'} "
                                       f"while still working; the task continues in a new turn from this checkpoint"})
@@ -1749,6 +1769,9 @@ class ApiAgent(ModelStrategy):
                                                 max(0.01, deadline - time.monotonic()), cancelled)
 
                     verdict, value = await hooks.finish(text, run_check, ask_model, emit, identity.model)
+                    if getattr(hooks, "state", None) and hooks.state():
+                        # Results and counters are durable before anything else happens.
+                        self._checkpoint(progress, request, "ledger")
                     if verdict == "stop":
                         return value
                     if verdict == "continue":
@@ -1769,6 +1792,8 @@ class ApiAgent(ModelStrategy):
                     code, reason = publication_problem
                     return ModelResult("blocked", f"{text}\n\nBLOCKED: push unverified ({code}). {reason}",
                                        error_code=code)
+                if getattr(hooks, "acceptance_pending", ""):
+                    coordination.acceptance_pending = hooks.acceptance_pending
                 return ModelResult("completed", text)
             repeat_stop = False
             refused_calls = 0
@@ -1794,6 +1819,10 @@ class ApiAgent(ModelStrategy):
                         hook_result = hooks.call(name, hook_arguments)
                         emit("tool_result", {"tool_call_id": str(call.get("id") or ""), "name": name,
                                              "ok": not hook_result.startswith("Error:")})
+                        if (getattr(hooks, "state", None) and hook_arguments.get("action") != "show"
+                                and not hook_result.startswith("Error:") and hooks.state()):
+                            # The plan is durable at once: a turn that fails later must not lose it.
+                            self._checkpoint(progress, request, "ledger")
                     else:
                         hook_result = hooks.before_tool(name, hook_arguments)
                     if hook_result is not None:
