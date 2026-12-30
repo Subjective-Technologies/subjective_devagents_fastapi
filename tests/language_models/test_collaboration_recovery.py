@@ -65,7 +65,8 @@ def system(tmp_path, monkeypatch):
                 **({'lease_id': self.lease_id} if self.lease_id and 'lease_id' not in data else {})})
         except ApiError as error:
             raise ModelError(error.code, error.message) from None
-        self._state = result['state']
+        if 'state' in result:   # an activity ping is answered without the state
+            self._state = result['state']
         if result.get('code') in {'LEASE_CONFLICT', 'WORKFLOW_VERSION_CONFLICT', 'WORKFLOW_VERSION_MISMATCH'}:
             raise ModelError(result['code'], 'Channel coordination rejected operation')
         return result

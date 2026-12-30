@@ -99,7 +99,8 @@ def test_two_channels_use_same_executor_and_distinct_worktrees(tmp_path, monkeyp
             result = journal.mutate(session.binding['channel_id'], session.actor, json.loads(json.dumps(payload)))
         except ApiError as error:
             raise ModelError(error.code, error.message) from None
-        session._state = result['state']
+        if 'state' in result:   # an activity ping is answered without the state
+            session._state = result['state']
         return result
 
     monkeypatch.setattr(ChannelSession, 'call', callback)
