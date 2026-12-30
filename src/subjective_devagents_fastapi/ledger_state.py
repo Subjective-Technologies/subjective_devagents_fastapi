@@ -21,6 +21,8 @@ SCHEDULER_ID = "ledger_v1"
 MAX_TASK_SECONDS = float(os.environ.get("LEDGER_MAX_TASK_SECONDS", "7200"))
 # Turns in a row that reached their limit and changed nothing measurable.
 MAX_IDLE_TURNS = int(os.environ.get("LEDGER_MAX_IDLE_TURNS", "2"))
+# The journal refuses a larger state (task_lifecycle.SCHEDULER_STATE_LIMIT is 40 000 characters).
+STATE_LIMIT = 36_000
 KINDS = ("implementation", "test", "deployment", "acceptance")
 ACCEPTANCE_PENDING = "FUNCTIONAL_ACCEPTANCE_PENDING"
 

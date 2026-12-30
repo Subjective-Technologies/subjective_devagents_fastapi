@@ -335,3 +335,42 @@ def test_10_a_provider_failure_is_still_recovered_with_the_ledger(world):
     chat.say('Claude, write one.txt and two.txt')
     chat.settle()
     assert [item['status'] for item in chat.dispatches] == ['FAILED', 'COMPLETED'] and chat.task['status'] == 'DONE'
+
+
+def test_11_a_report_survives_the_turn_that_received_it(world):
+    from subjective_devagents_fastapi.language_models.contracts import ModelError
+    notes = {}
+
+    def reply(messages, turn, call):
+        notes.setdefault(turn, messages[0]['content'])
+        if turn == 1:
+            return page_agent(messages, 1, call)
+        if turn == 2:
+            raise ModelError('invalid_provider_output', 'dies before anything is saved')
+        return [('Write', {'file_path': 'bridge.txt', 'content': 'retry\n'}), 'Fixed the lost answer.'][call - 1]
+    chat = world().chat('ledger_v1', reply, publish='off')
+    chat.say(PAGE)
+    chat.settle()
+    chat.say('problem not fixed')
+    chat.settle()
+    kept = ledger(chat)
+    assert [item['status'] for item in chat.dispatches] == ['BLOCKED', 'FAILED', 'BLOCKED']
+    assert '- page [acceptance] reopened' in notes[3] and '- unit [test] passed' in notes[3]
+    assert [item['text'] for item in kept['reports']] == ['problem not fixed'] and kept['attempts'] == 1
+
+
+def test_12_the_largest_plan_is_handed_over_whole(world):
+    big = [{'id': f'c{i}', 'text': 't' * 500, 'check': f'test -f f{i}.txt || echo ' + 'x' * 900 + ' | grep y'} for i in range(12)]
+
+    async def reply(messages, turn, call):
+        if turn == 1:
+            if call <= 3:
+                return [plan(big, goal='g' * 2000, steps=['s' * 500] * 30), write('f0'), 'Done.'][call - 1]
+            await until_limit()
+            return ('Read', {'file_path': 'f0.txt'})
+        return [('Bash', {'command': 'touch ' + ' '.join(f'f{i}.txt' for i in range(12))}), 'Done.'][call - 1]
+    chat = world(turn_seconds=2.5).chat('ledger_v1', reply, publish='off')
+    chat.say('Claude, make the twelve files')
+    chat.settle()
+    assert [item['status'] for item in chat.dispatches] == ['FAILED', 'COMPLETED'], chat.text()[:300]
+    assert len(ledger(chat)['ledger']['criteria']) == 12 and ledger(chat)['attempts'] == 2

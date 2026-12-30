@@ -248,6 +248,11 @@ class LedgerTurn:
     reports: list[dict] = field(default_factory=list)
     history: list[str] = field(default_factory=list)
     allowance_dispatch: str = ""
+    # How many messages of the person this ledger has taken into account.
+    person_seen: int = 0
+    message: str = ""
+    # Acceptance criteria of an earlier request that nobody ever confirmed.
+    unconfirmed: list[str] = field(default_factory=list)
     # The person's new message may be another request: action=plan may record a new ledger.
     new_request: bool = False
     changed_since_report: bool = True
@@ -293,6 +298,8 @@ class LedgerTurn:
         except ValueError as error:
             return f"Error: LEDGER_INVALID: {error}"
         if self.bounded:
+            if action == "plan" and self.new_request and self.message:
+                self.request = self.message   # the new plan answers the new message, not the first one
             problem = self._acceptance_problem(ledger, action)
             if problem:
                 return problem
@@ -303,6 +310,9 @@ class LedgerTurn:
         else:
             if self.ledger and self.new_request:
                 self._note("New plan for the person's new message. The earlier plan was: " + self._summary())
+                self.unconfirmed = (self.unconfirmed + [
+                    item["text"][:200] for item in self.ledger.criteria if item["kind"] == "acceptance"
+                    and self.status.get(item["id"], {}).get("status") not in {"passed", "confirmed"}])[-5:]
                 self.status, self.last, self.approved, self.refuted, self.wrote = {}, {}, False, [], False
                 self.replans = []
             self.original = [dict(item) for item in ledger.criteria]
@@ -641,7 +651,7 @@ class LedgerTurn:
             return None
         criteria = [item if ledger_state.storable(item["check"]) else {**item, "check": None, "withheld": True}
                     for item in (self.ledger.criteria if self.ledger else [])]
-        return {
+        state = {
             "schema": ledger_state.SCHEMA, "request": self.request[:2000],
             "ledger": {"goal": self.ledger.goal, "criteria": criteria, "steps": self.ledger.steps,
                        "size": self.ledger.size} if self.ledger else None,
@@ -656,8 +666,16 @@ class LedgerTurn:
             "total_seconds": round(self.total_seconds + self._spent() - self.seconds, 1),
             "wrote": self.wrote, "written": sorted(self.written)[:60], "started": self.started,
             "changed_since_report": self.changed_since_report, "new_request": self.new_request,
-            "allowance_dispatch": self.allowance_dispatch, "question": self.acceptance_pending,
+            "allowance_dispatch": self.allowance_dispatch, "person_seen": self.person_seen, "question": self.acceptance_pending,
+            "message": self.message, "unconfirmed": self.unconfirmed,
         }
+        # A state the journal refuses would lose the limits: shorten the plan's prose first, then drop
+        # the copy of the first criteria. Criteria, results and counters always fit.
+        if len(json.dumps(state)) > ledger_state.STATE_LIMIT and state["ledger"]:
+            state["ledger"]["steps"] = [step[:120] for step in self.ledger.steps[:15]]
+        if len(json.dumps(state)) > ledger_state.STATE_LIMIT:
+            state["original"] = []
+        return state
 
     def restore(self, task: dict | None, dispatch: dict | None = None, checkpoint: dict | None = None) -> None:
         """Continue the task: its stored ledger, and what the person wrote since.
@@ -669,21 +687,31 @@ class LedgerTurn:
         task, dispatch = task or {}, dispatch or {}
         person = task.get("person") if isinstance(task.get("person"), dict) else {}
         message = str(person.get("message") or "")
+        count = person.get("count") if isinstance(person.get("count"), int) else 0
         by_person = not dispatch.get("auto_successor") and not task.get("scheduler_handoffs")
+        delivered = False
         saved = self._stored(task.get("scheduler_state")) or (checkpoint or {}).get("scheduler_state")
         if not saved:
             # The delivered task was DONE and the person wrote again: the same request only when they say so.
             prior = self._stored(task.get("prior_scheduler_state"))
             saved = prior if prior and ledger_state.reports_failure(message) else None
+            delivered = bool(saved)
         self.turn_started = self.clock()
         if not isinstance(saved, dict) or saved.get("schema") != ledger_state.SCHEMA:
             self.request = str(person.get("request") or "")
-            self.allowance_dispatch = str(dispatch.get("id") or "")
+            self.allowance_dispatch, self.person_seen = str(dispatch.get("id") or ""), count
             self.progress_key = self._progress()
             return
         self._load(saved)
-        if by_person and str(dispatch.get("id") or "") != self.allowance_dispatch:
-            self.allowance_dispatch = str(dispatch.get("id") or "")
+        if count:
+            # The message itself decides, not how this turn was started: the turn that received it may
+            # have died before it saved anything, and its automatic successor must still act on it.
+            unread = delivered or count > self.person_seen
+        else:   # an older Chat API does not count messages
+            unread = by_person and str(dispatch.get("id") or "") != self.allowance_dispatch
+        self.allowance_dispatch, self.person_seen = (
+            str(dispatch.get("id") or "") if unread else self.allowance_dispatch), count
+        if unread:
             self._person_wrote(message)
 
     @staticmethod
@@ -706,7 +734,8 @@ class LedgerTurn:
         for name in ("status", "refuted", "reports", "history", "replans", "replans_used", "attempts", "best", "stalls",
                      "reviews", "approved", "review_note", "publish_attempts", "publish_asked", "seconds", "idle_turns",
                      "progress_key", "total_attempts", "total_seconds", "wrote", "started", "request",
-                     "changed_since_report", "new_request", "allowance_dispatch"):
+                     "changed_since_report", "new_request", "allowance_dispatch", "person_seen",
+                     "message", "unconfirmed"):
             if saved.get(name) is not None:
                 setattr(self, name, saved[name])
         if not self.ledger:
@@ -726,10 +755,10 @@ class LedgerTurn:
         elif ledger_state.confirms(message):
             for item in self._open():
                 self.status[item["id"]] = self._mark("confirmed", "person", message[:300])
-            self.refuted, self.changed_since_report = [], True
+            self.refuted, self.changed_since_report, self.unconfirmed = [], True, []
             self._note("The person confirmed it works: " + message[:200])
         else:
-            self.new_request = True
+            self.new_request, self.message = True, message[:2000]
             self._note("The person wrote: " + message[:300])
 
     def _reopen(self, message: str) -> None:
@@ -977,6 +1006,8 @@ class LedgerTurn:
                     lines.append("  " + _tail(output, 600).replace("\n", "\n  "))
             else:
                 lines.append(f"- [not run] {item['id']}: {item['text']}")
+        if self.unconfirmed:
+            lines.append("Still NOT VERIFIED from your earlier request: " + "; ".join(self.unconfirmed))
         if self.replans:
             lines.append("Re-planned: " + "; ".join(self.replans))
         before = {(item["id"], item["text"], item["check"]) for item in self.original or []}

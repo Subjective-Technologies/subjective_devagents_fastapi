@@ -1330,6 +1330,11 @@ class ApiAgent(ModelStrategy):
                 checkpoint = coordinated_checkpoint(progress, result.error_code or result.status,
                                                     request.identity, request.coordination)
                 checkpoint["context"] = progress.get("context_stats") or {}
+                if checkpoint.get("scheduler_state"):
+                    # Stored on its own first: the journal refuses a whole result over 48 000 characters.
+                    self._checkpoint(progress, request, result.error_code or result.status)
+                    if len(json.dumps(checkpoint)) + len(result.text or "") > 40_000:
+                        checkpoint.pop("scheduler_state")
                 summary = render_checkpoint({key: value for key, value in checkpoint.items() if key != "scheduler_state"},
                                             CONTINUATION_SUMMARY_LIMIT)
             except Exception:  # noqa: BLE001 - a summary must never hide the failure itself

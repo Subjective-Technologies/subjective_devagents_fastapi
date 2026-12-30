@@ -23,9 +23,9 @@ PAGE_PLAN = {'action': 'plan', 'goal': 'Download page works embedded in the dash
                           {'id': 'page', 'text': 'signed-in user sees downloads', 'check': None, 'kind': 'acceptance'}]}
 
 
-def bounded(**fields):
+def bounded(request='', **fields):
     turn = LedgerTurn(workspace='', bounded=True, publish='off', **fields)
-    turn.restore({}, {'id': 'd1'})
+    turn.restore({'person': {'request': request}}, {'id': 'd1'})
     return turn
 
 
@@ -295,3 +295,59 @@ def test_a_chat_api_that_blanks_the_plan_keeps_the_counters():
     assert nxt.ledger is None and nxt.attempts == 1 and nxt.wrote
     assert "You changed files without a ledger" in finish(nxt, [])[1]
     assert nxt.call('Ledger', PLAN).startswith('Ledger recorded') and nxt.attempts == 1
+
+
+def test_each_message_starts_one_allowance_whoever_started_the_turn():
+    def nxt(turn, count, dispatch, **record):
+        after = LedgerTurn(bounded=True)
+        after.restore({'scheduler_state': {'scheduler': PIN, 'state': json.loads(json.dumps(turn.state()))},
+                       'person': {'request': '', 'message': 'not fixed', 'count': count}}, {'id': dispatch, **record})
+        return after
+    turn = LedgerTurn(bounded=True)
+    turn.restore({'person': {'message': 'write value.txt', 'count': 1}}, {'id': 'd1'})
+    turn.call('Ledger', PLAN)
+    turn.before_tool('Write', {'file_path': '/w/value.txt'})
+    finish(turn, [FAIL])
+    same = nxt(turn, 1, 'd2', auto_successor=True)
+    assert same.attempts == 1 and not same.reports
+    # The dispatch the person started never ran; its automatic replacement reads the message.
+    unread = nxt(same, 2, 'd4', auto_successor=True)
+    assert unread.attempts == 0 and len(unread.reports) == 1
+    unread.before_tool('Write', {'file_path': '/w/value.txt'})
+    finish(unread, [FAIL])
+    again = nxt(unread, 2, 'd5', auto_successor=True)
+    assert again.attempts == 1 and len(again.reports) == 1   # read once, never a second allowance
+
+
+def test_a_new_request_gets_its_own_rules_and_the_old_one_is_not_forgotten():
+    turn = bounded(request=PAGE)
+    turn.call('Ledger', PAGE_PLAN)
+    turn.before_tool('Edit', {'file_path': '/w/a'})
+    finish(turn, ['ok', 'ok'])
+    nxt = successor(turn, 'now write value.txt', by_person=True)
+    assert nxt.call('Ledger', PLAN).startswith('Ledger recorded')   # no browser criterion for a file
+    nxt.before_tool('Write', {'file_path': '/w/value.txt'})
+    verdict, text = finish(nxt, ['ok'])
+    assert verdict == 'accept' and not nxt.acceptance_pending
+    assert 'Still NOT VERIFIED from your earlier request: signed-in user sees downloads' in text
+
+
+def test_a_question_about_the_task_is_answered_without_running_or_closing_it():
+    turn = bounded(request=PAGE)
+    turn.call('Ledger', PAGE_PLAN)
+    turn.before_tool('Edit', {'file_path': '/w/a'})
+    finish(turn, ['ok', 'ok'])
+    nxt = successor(turn, 'which files did you change?', by_person=True)
+    verdict, text = finish(nxt, [FAIL, FAIL], 'bridge.ts')
+    assert verdict == 'accept' and text.startswith('bridge.ts') and nxt.acceptance_pending and nxt.attempts == 0
+
+
+def test_the_largest_plan_still_fits_the_journal():
+    turn = bounded()
+    turn.call('Ledger', {**PLAN, 'goal': 'g' * 2000, 'steps': ['s' * 500] * 30, 'criteria': [
+        {'id': f'c{i}', 'text': 't' * 500, 'check': f'grep {i} ' + 'x' * 900} for i in range(12)]})
+    finish(turn, ['e' * 3000 + FAIL] * 12)
+    state = turn.state()
+    assert len(json.dumps(state)) <= ledger_state.STATE_LIMIT
+    nxt = successor(turn)
+    assert nxt.ledger.criteria == turn.ledger.criteria and nxt.attempts == 1 and len(nxt.status) == 12
